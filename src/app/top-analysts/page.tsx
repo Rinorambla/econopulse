@@ -15,14 +15,15 @@ import {
 import { StarIcon as StarSolid } from '@heroicons/react/24/solid'
 import { ThirteenFExplorer } from '@/components/analytics/ThirteenFExplorer'
 
+// A research firm ranked by the measured outcome of its ratings.
 type Analyst = {
   id: string
   name: string
   rating: number
-  company: string
   sector: string
   successRate: number
   avgReturn: number
+  alpha: number
   ratings: number
   lastRating: string
   coverage?: Coverage[]
@@ -34,10 +35,36 @@ type Coverage = {
   ticker: string
   company: string
   action: RatingAction
-  expectedReturn: number
-  priceTarget: number
+  grade: string
+  priceTarget: number | null
+  currentPrice: number | null
+  expectedReturn: number | null
   date: string
-  currentPrice?: number
+}
+
+type CompanyTally = {
+  ticker: string
+  company: string
+  buy: number
+  hold: number
+  sell: number
+  total: number
+  avgTarget: number | null
+  avgExpected: number | null
+}
+
+type SectorTally = { sector: string; ratings: number; buyShare: number; avgExpected: number | null }
+
+type LatestCall = {
+  symbol: string
+  analyst: string
+  firm: string
+  priceTarget: number
+  priceWhenPosted: number | null
+  publishedDate: string
+  title: string
+  url: string
+  publisher: string
 }
 
 type ApiData = {
@@ -46,14 +73,22 @@ type ApiData = {
   provider: string
   sectors: string[]
   analysts: Analyst[]
+  boards?: Record<string, Analyst[]>
+  companies?: CompanyTally[]
+  sectorStats?: SectorTally[]
+  latestCalls?: LatestCall[]
+  methodology?: { horizonDays: number; windowYears: number; minRatings: number; universe: number; loaded: number }
 }
 
-type SortKey = 'rank' | 'successRate' | 'avgReturn' | 'ratings' | 'lastRating'
+type SortKey = 'rank' | 'successRate' | 'avgReturn' | 'alpha' | 'ratings' | 'lastRating'
 
-function fmtPct(n: number | null | undefined): string {
+function fmtPct(n: number | null | undefined, digits = 1): string {
   if (n == null || !isFinite(n)) return '—'
-  return `${n.toFixed(2)}%`
+  return `${n.toFixed(digits)}%`
 }
+
+const fmtSigned = (n: number | null | undefined): string =>
+  n == null || !isFinite(n) ? '—' : `${n > 0 ? '+' : ''}${n.toFixed(1)}%`
 
 function fmtDate(iso: string): string {
   if (!iso) return '—'
@@ -93,7 +128,10 @@ export default function TopAnalystsPage() {
     setError(null)
     try {
       const r = await fetch('/api/top-analysts', { cache: 'no-store' })
-      if (!r.ok) throw new Error(`HTTP ${r.status}`)
+      if (!r.ok) {
+        const detail = await r.json().then((x) => x?.error).catch(() => null)
+        throw new Error(typeof detail === 'string' ? detail : `HTTP ${r.status}`)
+      }
       const j = (await r.json()) as ApiData
       setData(j)
     } catch (e: any) {
@@ -115,23 +153,21 @@ export default function TopAnalystsPage() {
 
   const sectors = useMemo(() => ['All', ...(data?.sectors || [])], [data])
 
-  // Ranked analysts (rank = position in the original sorted list)
+  // Ranked firms (rank = position on the board). A sector filter switches to
+  // that sector's own board, scored only on ratings issued in the sector.
   const ranked = useMemo(() => {
-    const list = data?.analysts || []
+    const list = (sector !== 'All' && data?.boards?.[sector]) || data?.analysts || []
     return list.map((a, i) => ({ ...a, rank: i + 1 }))
-  }, [data])
+  }, [data, sector])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    let rows = ranked.filter((a) => {
-      const matchesSector = sector === 'All' || a.sector === sector
-      const matchesQuery =
-        !q ||
-        a.name.toLowerCase().includes(q) ||
-        a.company.toLowerCase().includes(q) ||
-        a.sector.toLowerCase().includes(q)
-      return matchesSector && matchesQuery
-    })
+    let rows = ranked.filter((a) =>
+      !q ||
+      a.name.toLowerCase().includes(q) ||
+      a.sector.toLowerCase().includes(q) ||
+      (a.coverage || []).some((c) => c.ticker.toLowerCase() === q)
+    )
 
     rows = [...rows].sort((a, b) => {
       let cmp = 0
@@ -141,6 +177,9 @@ export default function TopAnalystsPage() {
           break
         case 'avgReturn':
           cmp = a.avgReturn - b.avgReturn
+          break
+        case 'alpha':
+          cmp = a.alpha - b.alpha
           break
         case 'ratings':
           cmp = a.ratings - b.ratings
@@ -156,7 +195,7 @@ export default function TopAnalystsPage() {
       return sortAsc ? cmp : -cmp
     })
     return rows
-  }, [ranked, query, sector, sortKey, sortAsc])
+  }, [ranked, query, sortKey, sortAsc])
 
   const toggleSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -168,47 +207,12 @@ export default function TopAnalystsPage() {
     }
   }
 
-  // Sector conviction: which sectors analysts are buying the most (by avg expected return)
-  const sectorStats = useMemo(() => {
-    const map = new Map<string, { count: number; ratings: number; sumReturn: number; sumSuccess: number }>()
-    for (const a of ranked) {
-      const cur = map.get(a.sector) || { count: 0, ratings: 0, sumReturn: 0, sumSuccess: 0 }
-      cur.count++
-      cur.ratings += a.ratings
-      cur.sumReturn += a.avgReturn
-      cur.sumSuccess += a.successRate
-      map.set(a.sector, cur)
-    }
-    return Array.from(map.entries())
-      .map(([sector, s]) => ({
-        sector,
-        count: s.count,
-        ratings: s.ratings,
-        avgReturn: s.sumReturn / s.count,
-        avgSuccess: s.sumSuccess / s.count,
-      }))
-      .sort((a, b) => b.avgReturn - a.avgReturn)
-  }, [ranked])
-
-  // Most-covered companies: aggregate every analyst's coverage into Buy/Hold/Sell tallies.
-  const companyStats = useMemo(() => {
-    const map = new Map<string, { ticker: string; company: string; buy: number; hold: number; sell: number; total: number; sumTarget: number; sumExpected: number }>()
-    for (const a of ranked) {
-      for (const c of a.coverage || []) {
-        const cur = map.get(c.ticker) || { ticker: c.ticker, company: c.company, buy: 0, hold: 0, sell: 0, total: 0, sumTarget: 0, sumExpected: 0 }
-        if (c.action === 'Buy') cur.buy++
-        else if (c.action === 'Sell') cur.sell++
-        else cur.hold++
-        cur.total++
-        cur.sumTarget += c.priceTarget
-        cur.sumExpected += c.expectedReturn
-        map.set(c.ticker, cur)
-      }
-    }
-    return Array.from(map.values())
-      .map((s) => ({ ...s, avgTarget: s.sumTarget / s.total, avgExpected: s.sumExpected / s.total }))
-      .sort((a, b) => b.total - a.total)
-  }, [ranked])
+  // Street view from every firm's latest rating per stock (last 12 months).
+  const sectorStats = useMemo(
+    () => [...(data?.sectorStats || [])].sort((a, b) => b.buyShare - a.buyShare),
+    [data]
+  )
+  const companyStats = data?.companies || []
 
   // Selected analyst for the detail modal (their buy/sell calls)
   const [selected, setSelected] = useState<Analyst | null>(null)
@@ -244,7 +248,7 @@ export default function TopAnalystsPage() {
               </div>
               <h1 className="text-3xl md:text-4xl font-bold tracking-tight">Top Wall Street Analysts</h1>
               <p className="text-gray-400 text-sm mt-1">
-                A list of Wall Street analysts, ranked by their performance.
+                Wall Street research firms ranked by the measured outcome of their stock ratings.
               </p>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
@@ -274,7 +278,7 @@ export default function TopAnalystsPage() {
                   <input
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Search analyst, firm or sector…"
+                    placeholder="Search firm, sector or ticker…"
                     className="w-full rounded-lg bg-slate-900/70 border border-slate-700/60 pl-9 pr-3 py-2 text-sm text-white placeholder:text-gray-500 focus:outline-none focus:border-blue-500/50"
                   />
                 </div>
@@ -300,19 +304,19 @@ export default function TopAnalystsPage() {
                         <SortHeader label="#" k="rank" align="left" />
                       </th>
                       <th className="px-3 py-2.5 text-left text-[10.5px] font-bold uppercase tracking-wider text-gray-400">
-                        Analyst
-                      </th>
-                      <th className="px-3 py-2.5 text-left text-[10.5px] font-bold uppercase tracking-wider text-gray-400 hidden md:table-cell">
-                        Company
+                        Research firm
                       </th>
                       <th className="px-3 py-2.5 text-left text-[10.5px] font-bold uppercase tracking-wider text-gray-400 hidden lg:table-cell">
-                        Sector
+                        {sector === 'All' ? 'Top sector' : 'Sector'}
                       </th>
                       <th className="px-3 py-2.5 text-right">
                         <SortHeader label="Success" k="successRate" />
                       </th>
                       <th className="px-3 py-2.5 text-right">
                         <SortHeader label="Avg Return" k="avgReturn" />
+                      </th>
+                      <th className="px-3 py-2.5 text-right hidden md:table-cell">
+                        <SortHeader label="vs S&P 500" k="alpha" />
                       </th>
                       <th className="px-3 py-2.5 text-right hidden sm:table-cell">
                         <SortHeader label="Ratings" k="ratings" />
@@ -336,7 +340,7 @@ export default function TopAnalystsPage() {
                             key={a.id}
                             onClick={() => setSelected(a)}
                             className="hover:bg-blue-500/10 transition cursor-pointer group"
-                            title={`See ${a.name}'s buy/sell calls`}
+                            title={`See ${a.name}'s current ratings`}
                           >
                             <td className="px-3 py-2.5">
                               <span className="inline-flex items-center justify-center min-w-[28px] h-6 rounded-md bg-slate-900/70 border border-slate-700/60 text-[12px] font-bold tabular-nums text-gray-300">
@@ -346,14 +350,12 @@ export default function TopAnalystsPage() {
                             <td className="px-3 py-2.5">
                               <div className="font-semibold text-white leading-tight group-hover:text-blue-300 transition">{a.name}</div>
                               <Stars score={a.rating} />
-                              <div className="text-[10px] text-gray-500 md:hidden mt-0.5">{a.company}</div>
                               {a.coverage && a.coverage.length > 0 && (
                                 <div className="text-[10px] text-blue-400/80 mt-0.5">
-                                  Covers {a.coverage.length}: {a.coverage.slice(0, 4).map((c) => c.ticker).join(', ')}{a.coverage.length > 4 ? '…' : ''}
+                                  Latest ratings: {a.coverage.slice(0, 5).map((c) => c.ticker).join(', ')}{a.coverage.length > 5 ? '…' : ''}
                                 </div>
                               )}
                             </td>
-                            <td className="px-3 py-2.5 text-gray-300 hidden md:table-cell">{a.company}</td>
                             <td className="px-3 py-2.5 hidden lg:table-cell">
                               <span className="inline-block rounded-md bg-slate-700/40 border border-slate-600/40 px-2 py-0.5 text-[11px] text-gray-300">
                                 {a.sector}
@@ -362,8 +364,11 @@ export default function TopAnalystsPage() {
                             <td className="px-3 py-2.5 text-right font-semibold tabular-nums text-emerald-400">
                               {fmtPct(a.successRate)}
                             </td>
-                            <td className="px-3 py-2.5 text-right font-semibold tabular-nums text-blue-300">
-                              {fmtPct(a.avgReturn)}
+                            <td className={`px-3 py-2.5 text-right font-semibold tabular-nums ${a.avgReturn >= 0 ? 'text-blue-300' : 'text-rose-400'}`}>
+                              {fmtSigned(a.avgReturn)}
+                            </td>
+                            <td className={`px-3 py-2.5 text-right font-semibold tabular-nums hidden md:table-cell ${a.alpha >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {fmtSigned(a.alpha)}
                             </td>
                             <td className="px-3 py-2.5 text-right tabular-nums text-gray-300 hidden sm:table-cell">
                               {a.ratings.toLocaleString('en-US')}
@@ -376,7 +381,7 @@ export default function TopAnalystsPage() {
                     {!loading && filtered.length === 0 && (
                       <tr>
                         <td colSpan={8} className="px-3 py-8 text-center text-gray-500 text-sm">
-                          No analysts match your filters.
+                          {error ? 'Rankings are unavailable right now.' : 'No firms match your filters.'}
                         </td>
                       </tr>
                     )}
@@ -398,7 +403,7 @@ export default function TopAnalystsPage() {
                       </>
                     ) : (
                       <>
-                        Show all {filtered.length} analysts
+                        Show all {filtered.length} firms
                         <ChevronDownIcon className="h-4 w-4" />
                       </>
                     )}
@@ -413,22 +418,21 @@ export default function TopAnalystsPage() {
                 <ChartBarIcon className="h-5 w-5 text-blue-400" />
                 <h2 className="text-sm font-bold uppercase tracking-wider text-gray-300">Sectors Analysts Are Buying</h2>
               </div>
-              <p className="text-[11px] text-gray-500 mb-4">Average expected return by sector across ranked analysts</p>
+              <p className="text-[11px] text-gray-500 mb-4">Share of Buy ratings among each sector&apos;s current ratings · median implied upside to target</p>
               <div className="space-y-2.5">
                 {loading && !data
                   ? Array.from({ length: 8 }).map((_, i) => (
                       <div key={i} className="h-8 bg-slate-700/30 rounded animate-pulse" />
                     ))
                   : sectorStats.map((s, i) => {
-                      const max = sectorStats[0]?.avgReturn || 1
-                      const w = Math.max(6, (s.avgReturn / max) * 100)
+                      const w = Math.max(6, s.buyShare)
                       return (
                         <div key={s.sector}>
                           <div className="flex items-center justify-between text-[11px] mb-0.5">
                             <span className="font-semibold text-gray-200">{s.sector}</span>
                             <span className="tabular-nums">
-                              <span className="text-blue-300 font-semibold">{fmtPct(s.avgReturn)}</span>
-                              <span className="text-gray-600"> · {s.count} analysts</span>
+                              <span className="text-blue-300 font-semibold">{fmtPct(s.buyShare, 0)} Buy</span>
+                              <span className="text-gray-600"> · upside {fmtSigned(s.avgExpected)}</span>
                             </span>
                           </div>
                           <div className="h-2.5 rounded bg-slate-900/60 overflow-hidden">
@@ -477,7 +481,7 @@ export default function TopAnalystsPage() {
                     <span className="flex items-center gap-1 text-rose-400"><span className="w-2 h-2 rounded-sm bg-rose-500" />Sell</span>
                   </div>
                 </div>
-                <p className="text-[11px] text-gray-500 mb-3">Total analyst calls per stock — buy/hold/sell split</p>
+                <p className="text-[11px] text-gray-500 mb-3">Firms with a current rating per stock — buy/hold/sell split · median target vs price</p>
                 <div className="space-y-2">
                   {loading && !data
                     ? Array.from({ length: 8 }).map((_, i) => (
@@ -497,7 +501,7 @@ export default function TopAnalystsPage() {
                                 <span className="text-gray-500 font-normal"> · {s.company}</span>
                               </span>
                               <span className="tabular-nums text-gray-400">
-                                {s.total} calls · <span className="text-blue-300">{fmtPct(s.avgExpected)}</span>
+                                {s.total} firms · <span className="text-blue-300">{fmtSigned(s.avgExpected)}</span>
                               </span>
                             </div>
                             <div className="h-2.5 rounded bg-slate-900/60 overflow-hidden flex" style={{ width: `${w}%` }} title={`${s.buy} Buy · ${s.hold} Hold · ${s.sell} Sell`}>
@@ -512,6 +516,72 @@ export default function TopAnalystsPage() {
               </div>
             </section>
           </div>
+
+          {/* ===== Latest individual analyst calls (named, sourced) ===== */}
+          {(data?.latestCalls?.length ?? 0) > 0 && (
+            <section className="mt-6 rounded-xl bg-slate-800/40 border border-slate-700/60 overflow-hidden">
+              <div className="p-4 border-b border-slate-700/60">
+                <h2 className="text-sm font-bold uppercase tracking-wider text-gray-300">Latest Analyst Calls</h2>
+                <p className="text-[11px] text-gray-500 mt-0.5">The newest published price targets, with the analyst who issued them and the source article.</p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-700/60 bg-slate-900/40 text-[10.5px] font-bold uppercase tracking-wider text-gray-400">
+                      <th className="px-3 py-2.5 text-left">Date</th>
+                      <th className="px-3 py-2.5 text-left">Stock</th>
+                      <th className="px-3 py-2.5 text-left">Analyst</th>
+                      <th className="px-3 py-2.5 text-right">Price Target</th>
+                      <th className="px-3 py-2.5 text-right">Implied</th>
+                      <th className="px-3 py-2.5 text-left hidden md:table-cell">Source</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {data!.latestCalls!.map((c) => {
+                      const implied = c.priceWhenPosted ? (c.priceTarget / c.priceWhenPosted - 1) * 100 : null
+                      return (
+                        <tr key={`${c.symbol}-${c.analyst}-${c.publishedDate}`} className="hover:bg-slate-800/40 transition">
+                          <td className="px-3 py-2.5 text-[12px] text-gray-400 whitespace-nowrap">{fmtDate(c.publishedDate)}</td>
+                          <td className="px-3 py-2.5 font-bold text-white">{c.symbol}</td>
+                          <td className="px-3 py-2.5">
+                            <div className="font-semibold text-gray-200 leading-tight">{c.analyst}</div>
+                            <div className="text-[11px] text-gray-500">{c.firm}</div>
+                          </td>
+                          <td className="px-3 py-2.5 text-right tabular-nums text-gray-200">${c.priceTarget.toLocaleString('en-US')}</td>
+                          <td className={`px-3 py-2.5 text-right tabular-nums font-semibold ${implied == null ? 'text-gray-500' : implied >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{fmtSigned(implied)}</td>
+                          <td className="px-3 py-2.5 hidden md:table-cell max-w-[360px]">
+                            {c.url ? (
+                              <a href={c.url} target="_blank" rel="noopener noreferrer" className="text-[12px] text-blue-300 hover:text-blue-200 hover:underline line-clamp-1" title={c.title}>
+                                {c.title || c.publisher}
+                              </a>
+                            ) : (
+                              <span className="text-[12px] text-gray-400 line-clamp-1">{c.title}</span>
+                            )}
+                            <div className="text-[10px] text-gray-600">{c.publisher}</div>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* ===== How the numbers are produced ===== */}
+          {data?.methodology && (
+            <section className="mt-6 rounded-xl bg-slate-900/50 border border-slate-700/60 p-4 text-[12px] text-gray-400 leading-relaxed">
+              <h2 className="text-[11px] font-bold uppercase tracking-wider text-gray-300 mb-1.5">How the ranking is computed</h2>
+              Every figure is measured from published data. For {data.methodology.loaded} large-cap US stocks we read each research firm&apos;s rating
+              history over the last {data.methodology.windowYears} years. Each Buy or Sell rating is held for {data.methodology.horizonDays} trading days
+              (about three months): <span className="text-emerald-400">Success</span> is the share of ratings where the stock moved the way the rating said,{' '}
+              <span className="text-blue-300">Avg Return</span> is the average return per rating in the direction of the call, and{' '}
+              <span className="text-emerald-400">vs S&amp;P 500</span> is that return in excess of the index over the same days. Reiterations within 30 days count once, Hold
+              ratings are not scored, and firms need at least {data.methodology.minRatings} scored ratings and a rating in the last 12 months to be ranked.
+              Stars blend success rate (45%), excess return (45%) and sample size (10%). Current ratings and price targets are each firm&apos;s latest per stock.
+              Sources: Yahoo Finance rating history and prices; Financial Modeling Prep for the latest analyst calls.
+            </section>
+          )}
 
           {/* ===== 13F institutional holdings, by quarter ===== */}
           <section className="mt-6 rounded-xl bg-slate-800/40 border border-slate-700/60 overflow-hidden">
@@ -533,14 +603,14 @@ export default function TopAnalystsPage() {
           </section>
 
           <p className="text-[11px] text-gray-500 text-center mt-6">
-            Top Analyst AI ranks Wall Street analysts by success rate and average return, auto-refreshed every 5 minutes.
+            Rankings are recomputed from published rating history every six hours; live prices refresh with them.
             For information only — not investment advice.
           </p>
         </div>
         <Footer />
       </div>
 
-      {/* ===== Analyst detail modal: what they bought / sold ===== */}
+      {/* ===== Firm detail modal: its latest rating on each stock ===== */}
       {selected && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
@@ -558,12 +628,13 @@ export default function TopAnalystsPage() {
                   <Stars score={selected.rating} />
                 </div>
                 <p className="text-[12px] text-gray-400 mt-0.5">
-                  {selected.company} · <span className="text-gray-300">{selected.sector}</span>
+                  Research firm · <span className="text-gray-300">{selected.sector}</span>
                 </p>
                 <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2 text-[11px]">
                   <span className="text-gray-400">Success: <span className="text-emerald-400 font-semibold">{fmtPct(selected.successRate)}</span></span>
-                  <span className="text-gray-400">Avg return: <span className="text-blue-300 font-semibold">{fmtPct(selected.avgReturn)}</span></span>
-                  <span className="text-gray-400">Ratings: <span className="text-gray-200 font-semibold">{selected.ratings.toLocaleString('en-US')}</span></span>
+                  <span className="text-gray-400">Avg return: <span className="text-blue-300 font-semibold">{fmtSigned(selected.avgReturn)}</span></span>
+                  <span className="text-gray-400">vs S&amp;P 500: <span className={`font-semibold ${selected.alpha >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{fmtSigned(selected.alpha)}</span></span>
+                  <span className="text-gray-400">Scored ratings: <span className="text-gray-200 font-semibold">{selected.ratings.toLocaleString('en-US')}</span></span>
                 </div>
               </div>
               <button
@@ -586,7 +657,7 @@ export default function TopAnalystsPage() {
                   <span className="px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold">{buy} Buy</span>
                   <span className="px-2.5 py-1 rounded-md bg-slate-600/20 border border-slate-500/30 text-gray-300 font-semibold">{hold} Hold</span>
                   <span className="px-2.5 py-1 rounded-md bg-rose-500/15 border border-rose-500/30 text-rose-300 font-semibold">{sell} Sell</span>
-                  <span className="ml-auto text-gray-500">{cov.length} stocks covered</span>
+                  <span className="ml-auto text-gray-500">{cov.length} latest ratings</span>
                 </div>
               )
             })()}
@@ -618,11 +689,12 @@ export default function TopAnalystsPage() {
                         </td>
                         <td className="px-3 py-2.5 text-center">
                           <span className={`inline-block px-2 py-0.5 rounded-md border text-[11px] font-semibold ${badge}`}>{c.action}</span>
+                          {c.grade && c.grade !== c.action && <div className="text-[10px] text-gray-500 mt-0.5">{c.grade}</div>}
                         </td>
                         <td className="px-3 py-2.5 text-right tabular-nums text-gray-400 hidden sm:table-cell">{c.currentPrice ? `$${c.currentPrice.toLocaleString('en-US')}` : '—'}</td>
-                        <td className="px-3 py-2.5 text-right tabular-nums text-gray-200">${c.priceTarget.toLocaleString('en-US')}</td>
-                        <td className={`px-3 py-2.5 text-right tabular-nums font-semibold ${c.expectedReturn >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {c.expectedReturn >= 0 ? '+' : ''}{c.expectedReturn.toFixed(1)}%
+                        <td className="px-3 py-2.5 text-right tabular-nums text-gray-200">{c.priceTarget != null ? `$${c.priceTarget.toLocaleString('en-US')}` : '—'}</td>
+                        <td className={`px-3 py-2.5 text-right tabular-nums font-semibold ${c.expectedReturn == null ? 'text-gray-500' : c.expectedReturn >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {fmtSigned(c.expectedReturn)}
                         </td>
                         <td className="px-4 sm:px-5 py-2.5 text-right text-[12px] text-gray-400 hidden sm:table-cell">{fmtDate(c.date)}</td>
                       </tr>
@@ -637,7 +709,7 @@ export default function TopAnalystsPage() {
               </table>
             </div>
             <div className="px-4 sm:px-5 py-2.5 border-t border-slate-700/60 text-[10px] text-gray-600 text-center">
-              Price targets and calls are illustrative — for information only, not investment advice.
+              Latest rating and price target published by the firm for each stock (last 12 months). For information only — not investment advice.
             </div>
           </div>
         </div>

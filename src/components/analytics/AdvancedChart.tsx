@@ -5,6 +5,7 @@ import { useLocalStorage } from '@/hooks/useLocalStorage'
 import { useAuth } from '@/hooks/useAuth'
 import { normalizeSymbol } from '@/lib/symbol-resolver'
 import { ECON_BY_SYMBOL } from '@/lib/econ-catalog'
+import { createTimeIndex, type TimeIndex } from '@/lib/chart-time-anchor'
 import {
   createChart,
   CandlestickSeries,
@@ -1568,6 +1569,9 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   const [hoverPt, setHoverPt] = useState<DrawPoint | null>(null)
   // Selected drawing + floating edit menu (click a drawing with the cursor tool)
   const [selectedDrawingId, setSelectedDrawingId] = useState<number | null>(null)
+  // Magnet: a new or dragged anchor sticks to the candle's open/high/low/close
+  // when the pointer is within a few pixels of it.
+  const [magnet, setMagnet] = useLocalStorage<boolean>('mkt:magnet', true)
   const [drawMenu, setDrawMenu] = useState<{ x: number; y: number; id: number; flipX: boolean; flipY: boolean } | null>(null)
   // Inline text-note editor: rendered directly on the chart at the clicked point
   // (replaces window.prompt — works properly on iPhone/tablet keyboards too).
@@ -1682,6 +1686,77 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   const selectedDrawingIdRef = useRef(selectedDrawingId); useEffect(() => { selectedDrawingIdRef.current = selectedDrawingId }, [selectedDrawingId])
   // Bars + active indicators exposed to the canvas overlay renderer (volume profiles).
   const barsRef = useRef(bars); useEffect(() => { barsRef.current = bars }, [bars])
+  const magnetRef = useRef(magnet); useEffect(() => { magnetRef.current = magnet }, [magnet])
+
+  // ── Time anchoring ────────────────────────────────────────────────────────
+  // A drawing anchor is an instant, not a bar number: its position on screen is
+  // resolved against the bars currently loaded every time it is painted, so
+  // it stays on the same candles through timeframe switches and data reloads.
+  const formatTimeRef = useRef<((t: number) => Time) | null>(null)
+  const timeIndexCacheRef = useRef<{ bars: Bar[]; n: number; last: number; index: TimeIndex } | null>(null)
+  const getTimeIndex = useCallback((): TimeIndex => {
+    const b = barsRef.current
+    const n = b.length
+    const lastTime = n ? b[n - 1].time : 0
+    const hit = timeIndexCacheRef.current
+    if (hit && hit.bars === b && hit.n === n && hit.last === lastTime) return hit.index
+    const scale = chartRef.current?.timeScale()
+    const fmt = formatTimeRef.current
+    let complete = !!scale && !!fmt
+    const index = createTimeIndex(b.map(x => x.time), (i) => {
+      // Compare overlays can add their own dates to the time scale, so each
+      // bar's scale position is read from the chart rather than assumed.
+      let pos: number | null = null
+      try { pos = scale && fmt ? scale.timeToIndex(fmt(b[i].time), false) : null } catch { pos = null }
+      if (pos == null) complete = false
+      return pos
+    })
+    if (complete) timeIndexCacheRef.current = { bars: b, n, last: lastTime, index }
+    return index
+  }, [])
+  const pointLogical = useCallback(
+    (p: DrawPoint): number => (p.t != null ? getTimeIndex().timeToLogical(p.t) ?? p.logical : p.logical),
+    [getTimeIndex],
+  )
+  // Horizontal pixel of an anchor. The chart only converts whole bar positions
+  // (a fractional one comes back as 0, which used to throw every re-anchored
+  // drawing against the left edge), so in-between positions are interpolated
+  // from the two neighbouring bars.
+  const pointX = useCallback((p: DrawPoint): number | null => {
+    const scale = chartRef.current?.timeScale()
+    if (!scale) return null
+    const l = pointLogical(p)
+    const whole = Math.floor(l)
+    const x0 = scale.logicalToCoordinate(whole as Logical)
+    if (x0 == null || whole === l) return x0
+    const x1 = scale.logicalToCoordinate((whole + 1) as Logical)
+    return x1 == null ? x0 : x0 + (l - whole) * (x1 - x0)
+  }, [pointLogical])
+  // Pixel → anchor: the time snaps to a bar, the price to that bar's OHLC when
+  // the magnet is on and the pointer is close to one of them.
+  const anchorAt = useCallback((x: number, y: number, useMagnet: boolean): DrawPoint | null => {
+    const chart = chartRef.current, main = mainSeriesRef.current
+    if (!chart || !main) return null
+    const raw = chart.timeScale().coordinateToLogical(x as any)
+    let price: number | null = main.coordinateToPrice(y)
+    if (raw == null || price == null) return null
+    const index = getTimeIndex()
+    const logical = index.snapLogical(raw as number)
+    if (useMagnet && magnetRef.current) {
+      const i = index.barIndexAt(logical)
+      const bar = i != null ? barsRef.current[i] : null
+      if (bar) {
+        let best = Infinity
+        for (const level of [bar.open, bar.high, bar.low, bar.close]) {
+          const ly = main.priceToCoordinate(level)
+          if (ly == null) continue
+          const dist = Math.abs(ly - y)
+          if (dist < best && dist <= 12) { best = dist; price = level }
+        }
+      }
+    }
+    return { logical, price, t: index.logicalToTime(logical) ?? undefined }
+  }, [getTimeIndex])
   // Extended-hours shading applies to plain US-listed equities/ETFs (the only
   // instruments Yahoo returns pre/post bars for). Futures, FX, crypto, ratios,
   // macro series and foreign listings (dotted suffix) are excluded.
@@ -1705,7 +1780,13 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   const currentRange = useMemo(() => RANGE_OPTS.find(r => r.key === rangeKey) || RANGE_OPTS[3], [rangeKey])
 
   // ========== Fetch Data ==========
+  // `barsTagRef` records which symbol + timeframe the loaded bars belong to, and
+  // `fetchSeqRef` lets a slow response for an abandoned selection be dropped.
+  const fetchSeqRef = useRef(0)
+  const barsTagRef = useRef('')
   const fetchData = useCallback(async () => {
+    const seq = ++fetchSeqRef.current
+    const tag = `${symbol}|${rangeKey}`
     setLoading(true)
     setError(null)
     try {
@@ -1770,6 +1851,8 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
         if (ratio.length < 2) throw new Error(`No overlapping data for ${symbol}`)
         const seenR = new Set<number>()
         const uniqueR = ratio.filter((b) => { if (seenR.has(b.time)) return false; seenR.add(b.time); return true })
+        if (seq !== fetchSeqRef.current) return
+        barsTagRef.current = tag
         setBars(uniqueR)
         const lastR = uniqueR[uniqueR.length - 1]
         const prevR = uniqueR[uniqueR.length - 2]
@@ -1842,6 +1925,8 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       // Deduplicate by time
       const seen = new Set<number>()
       const unique = parsed.filter(b => { if (seen.has(b.time)) return false; seen.add(b.time); return true })
+      if (seq !== fetchSeqRef.current) return
+      barsTagRef.current = tag
       setBars(unique)
 
       // Last price info
@@ -1855,13 +1940,14 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
         })
       }
     } catch (e: any) {
+      if (seq !== fetchSeqRef.current) return
       const msg: string = e?.message || 'Failed to load data'
       // "API 404" is meaningless to users — the symbol simply doesn't exist.
       setError(/API 4\d\d/.test(msg) || /No data/i.test(msg) ? `Symbol not found: ${symbol}` : msg)
       setBars([])
       setLastPrice(null)
     } finally {
-      setLoading(false)
+      if (seq === fetchSeqRef.current) setLoading(false)
     }
   }, [symbol, currentRange, rangeKey])
 
@@ -2070,6 +2156,16 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   const [layoutTick, setLayoutTick] = useState(0)
   useEffect(() => {
     if (!chartContainerRef.current || bars.length < 2) return
+    // Right after a symbol or timeframe switch the bars in state are still the
+    // previous selection's. Building with them puts candles (and every drawing)
+    // in the wrong place for a moment, and intraday bars keyed by date even
+    // fail to render — so wait for the set that matches the selection.
+    if (barsTagRef.current !== `${symbol}|${rangeKey}`) {
+      mainSeriesRef.current = null
+      const oc = overlayCanvasRef.current
+      oc?.getContext('2d')?.clearRect(0, 0, oc.width, oc.height)
+      return
+    }
     if (chartContainerRef.current.clientWidth === 0) {
       const id = window.setTimeout(() => setLayoutTick(t => t + 1), 50)
       return () => window.clearTimeout(id)
@@ -2131,6 +2227,9 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       const d = new Date(t * 1000)
       return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}` as Time
     }
+    // A rebuilt chart has a new time scale: drawings re-resolve against it.
+    formatTimeRef.current = formatTime
+    timeIndexCacheRef.current = null
 
     const candleData: CandlestickData[] = bars.map(b => ({
       time: formatTime(b.time) as Time,
@@ -2883,9 +2982,10 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       const tool = activeToolRef.current
       const main = mainSeriesRef.current
       if (tool !== 'cursor' && tool !== 'crosshair' && param.point && main) {
-        const logical = chart.timeScale().coordinateToLogical(param.point.x)
-        const price = main.coordinateToPrice(param.point.y)
-        if (logical != null && price != null) setHoverPt({ logical, price })
+        // Preview exactly where the anchor will land (bar + magnet snap).
+        const hp = anchorAt(param.point.x, param.point.y, tool !== 'alert')
+        const cur = hoverPtRef.current
+        if (hp && (!cur || cur.logical !== hp.logical || cur.price !== hp.price)) setHoverPt(hp)
       } else if (hoverPtRef.current) {
         setHoverPt(null)
       }
@@ -2930,21 +3030,9 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       }
       if (tool === 'crosshair') return
 
-      const logical = chart.timeScale().coordinateToLogical(param.point.x)
       const price = mainSeriesRef.current.coordinateToPrice(param.point.y)
-      if (logical == null || price == null) return
-      const barsNow = barsRef.current
-      const tAnchor = (() => {
-        const n = barsNow.length
-        if (!n) return undefined
-        const i = Math.floor(logical as number)
-        const frac = (logical as number) - i
-        const stepL = n > 1 ? barsNow[1].time - barsNow[0].time : 86400
-        const stepR = n > 1 ? barsNow[n - 1].time - barsNow[n - 2].time : 86400
-        const timeAt = (idx: number): number => idx < 0 ? barsNow[0].time + idx * (stepL || 86400) : idx >= n ? barsNow[n - 1].time + (idx - (n - 1)) * (stepR || 86400) : barsNow[idx].time
-        return timeAt(i) + (timeAt(i + 1) - timeAt(i)) * frac
-      })()
-      const pt: DrawPoint = { logical, price, t: tAnchor }
+      const pt = anchorAt(param.point.x, param.point.y, true)
+      if (price == null || !pt) return
 
       if (tool === 'alert') {
         addAlert(Math.round(price * 100) / 100)
@@ -3082,7 +3170,7 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     ctx.clearRect(0, 0, W, H)
 
     const toXY = (p: DrawPoint): { x: number; y: number } | null => {
-      const x = chart.timeScale().logicalToCoordinate(p.logical as any)
+      const x = pointX(p)
       const y = main.priceToCoordinate(p.price)
       if (x == null || y == null) return null
       return { x, y }
@@ -3430,6 +3518,26 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
           ctx.fillRect(p.x - 5, p.y - 5, 10, 10)
           ctx.strokeRect(p.x - 5, p.y - 5, 10, 10)
         }
+        // Read-out for a selected line: move, bars spanned and elapsed time.
+        if ((d.tool === 'trendline' || d.tool === 'ray' || d.tool === 'arrow') && a && b && d.pts.length >= 2) {
+          const [p1, p2] = d.pts
+          const pct = p1.price ? (p2.price / p1.price - 1) * 100 : 0
+          const span = Math.round(Math.abs(pointLogical(p2) - pointLogical(p1)))
+          const secs = p1.t != null && p2.t != null ? Math.abs(p2.t - p1.t) : 0
+          const elapsed = secs >= 2 * 86400 ? `${Math.round(secs / 86400)}d` : secs >= 3600 ? `${Math.round(secs / 3600)}h` : secs ? `${Math.round(secs / 60)}m` : ''
+          const label = `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%  ·  ${span} bars${elapsed ? `  ·  ${elapsed}` : ''}`
+          ctx.font = '600 11px ui-sans-serif, system-ui'
+          const tw = ctx.measureText(label).width + 12
+          const mx = Math.max(4, Math.min(W - tw - 4, (a.x + b.x) / 2 - tw / 2))
+          const my = Math.max(4, Math.min(H - 22, (a.y + b.y) / 2 - 26))
+          ctx.fillStyle = 'rgba(2,6,23,0.9)'
+          ctx.strokeStyle = pct >= 0 ? 'rgba(8,153,129,0.9)' : 'rgba(242,54,69,0.9)'
+          ctx.lineWidth = 1
+          ctx.beginPath(); ctx.rect(mx, my, tw, 18); ctx.fill(); ctx.stroke()
+          ctx.fillStyle = '#e2e8f0'
+          ctx.textAlign = 'left'; ctx.textBaseline = 'middle'
+          ctx.fillText(label, mx + 6, my + 9.5)
+        }
       }
       ctx.restore()
     }
@@ -3497,7 +3605,7 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
         ctx.beginPath(); ctx.arc(xy.x, xy.y, 4, 0, Math.PI * 2); ctx.fill(); ctx.restore()
       })
     }
-  }, [])
+  }, [pointLogical, pointX])
 
   // Trigger redraw on drawings/pending/hover/tool changes
   useEffect(() => { requestAnimationFrame(redrawOverlay) }, [drawings, pendingPts, hoverPt, activeTool, selectedDrawingId, indicators, redrawOverlay, bars, earningsMarks, dividendMarks])
@@ -3509,65 +3617,29 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   const ptToXY = useCallback((p: DrawPoint): { x: number; y: number } | null => {
     const chart = chartRef.current, main = mainSeriesRef.current
     if (!chart || !main) return null
-    const x = chart.timeScale().logicalToCoordinate(p.logical as any)
+    const x = pointX(p)
     const y = main.priceToCoordinate(p.price)
     if (x == null || y == null) return null
     return { x, y }
-  }, [])
+  }, [pointX])
 
-  // ── Time anchoring: drawings persist by TIMESTAMP, not bar index, so they
-  // stay glued to the same candles when the user switches timeframe (1D→1Y).
-  const logicalToTime = useCallback((l: number): number | null => {
-    const b = barsRef.current
-    const n = b.length
-    if (!n) return null
-    const stepR = n > 1 ? (b[n - 1].time - b[n - 2].time) : 86400
-    const stepL = n > 1 ? (b[1].time - b[0].time) : 86400
-    const timeAt = (idx: number): number => {
-      if (idx < 0) return b[0].time + idx * (stepL || 86400)
-      if (idx >= n) return b[n - 1].time + (idx - (n - 1)) * (stepR || 86400)
-      return b[idx].time
-    }
-    const i = Math.floor(l)
-    const frac = l - i
-    const t0 = timeAt(i)
-    const t1 = timeAt(i + 1)
-    return t0 + (t1 - t0) * frac
-  }, [])
-
-  const timeToLogical = useCallback((t: number): number | null => {
-    const b = barsRef.current
-    const n = b.length
-    if (!n) return null
-    if (t <= b[0].time) {
-      const step = n > 1 ? (b[1].time - b[0].time) : 86400
-      return (t - b[0].time) / (step || 86400)
-    }
-    if (t >= b[n - 1].time) {
-      const step = n > 1 ? (b[n - 1].time - b[n - 2].time) : 86400
-      return (n - 1) + (t - b[n - 1].time) / (step || 86400)
-    }
-    let lo = 0, hi = n - 1
-    while (lo + 1 < hi) { const mid = (lo + hi) >> 1; if (b[mid].time <= t) lo = mid; else hi = mid }
-    const span = b[hi].time - b[lo].time || 1
-    return lo + (t - b[lo].time) / span
-  }, [])
-
-  // Re-anchor every drawing when a new bar set loads (timeframe/symbol change):
-  // points with a stored timestamp get a fresh logical index in the new series;
-  // legacy points (no timestamp) are back-filled once from their current index.
+  // Keep each anchor's cached bar position in step with the loaded bars, and
+  // give anchors saved before time anchoring existed a timestamp (once, from
+  // the timeframe they are first seen on). Painting never depends on this: it
+  // always resolves from the timestamp.
   useEffect(() => {
     if (!bars.length) return
+    const index = getTimeIndex()
     setDrawings(list => {
       let changed = false
       const next = list.map(d => {
         const pts = d.pts.map(p => {
           if (p.t != null) {
-            const l = timeToLogical(p.t)
+            const l = index.timeToLogical(p.t)
             if (l != null && Math.abs(l - p.logical) > 1e-6) { changed = true; return { ...p, logical: l } }
             return p
           }
-          const t = logicalToTime(p.logical)
+          const t = index.logicalToTime(p.logical)
           if (t != null) { changed = true; return { ...p, t } }
           return p
         })
@@ -3707,16 +3779,10 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     return () => window.removeEventListener('keydown', onKey)
   }, [deleteSelected])
 
-  // Pixel → drawing point (inverse of ptToXY); used while dragging an anchor so the
-  // shape follows the pointer in data space (survives pan/zoom afterwards).
-  const xyToPt = useCallback((x: number, y: number): DrawPoint | null => {
-    const chart = chartRef.current, main = mainSeriesRef.current
-    if (!chart || !main) return null
-    const logical = chart.timeScale().coordinateToLogical(x as any)
-    const price = main.coordinateToPrice(y)
-    if (logical == null || price == null) return null
-    return { logical: logical as number, price, t: logicalToTime(logical as number) ?? undefined }
-  }, [logicalToTime])
+  // Pixel → drawing point (inverse of ptToXY); used while dragging so the shape
+  // follows the pointer in data space. A single anchor uses the magnet; a whole
+  // shape keeps its own geometry and only snaps to bars.
+  const xyToPt = useCallback((x: number, y: number, useMagnet = false): DrawPoint | null => anchorAt(x, y, useMagnet), [anchorAt])
 
   // Return which anchor handle of a drawing (if any) sits under the pixel. Larger
   // tolerance for touch so endpoints are easy to grab with a finger.
@@ -3796,10 +3862,10 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       let nextPts: DrawPoint[] | null = null
       if (drag.idx === -1) {
         // Move the whole shape: shift every anchor by the pixel delta.
-        const moved = drag.origXY.map(p => xyToPt(p.x + dx, p.y + dy))
+        const moved = drag.origXY.map(p => xyToPt(p.x + dx, p.y + dy, false))
         if (moved.every(Boolean)) nextPts = moved as DrawPoint[]
       } else {
-        const p = xyToPt(drag.origXY[drag.idx].x + dx, drag.origXY[drag.idx].y + dy)
+        const p = xyToPt(drag.origXY[drag.idx].x + dx, drag.origXY[drag.idx].y + dy, true)
         if (p) nextPts = drag.origPts.map((pt, i) => (i === drag.idx ? p : pt))
       }
       if (!nextPts) return
@@ -3989,6 +4055,14 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
                     {t.label}
                   </button>
                 ))}
+                <button
+                  onClick={() => setMagnet(!magnet)}
+                  className="w-full flex items-center justify-between border-t border-white/10 mt-1 pt-1.5 px-2 pb-1 text-[11px] text-gray-300 hover:text-white"
+                  title="Stick anchors to the candle's open, high, low or close"
+                >
+                  <span>🧲 Magnet (snap to OHLC)</span>
+                  <span className={`px-1.5 rounded text-[9px] font-bold ${magnet ? 'bg-amber-500/25 text-amber-200' : 'bg-white/5 text-gray-500'}`}>{magnet ? 'ON' : 'OFF'}</span>
+                </button>
                 {drawings.length > 0 && (
                   <div className="border-t border-white/10 mt-1 pt-1 flex gap-1">
                     <button onClick={() => { undoDrawing(); setToolsOpen(false) }} className="flex-1 px-2 py-1 text-[10px] rounded bg-white/5 hover:bg-white/10 text-gray-300">↶ Undo</button>

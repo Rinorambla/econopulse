@@ -3,37 +3,81 @@ export const runtime = 'nodejs';
 export const maxDuration = 25;
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getOptionsMetrics, getFallbackOptionsMetrics } from '@/lib/options-provider';
+import { getOptionsAnalytics, type OptionsAnalytics, type Level } from '@/lib/options-chain';
 import { getClientIp, rateLimit, rateLimitHeaders } from '@/lib/rate-limit';
 
 type APIMetrics = {
   symbol: string;
-  putCallRatioVol?: string | null;
-  putCallRatioOI?: string | null;
-  gammaExposure?: number | null;
-  gammaLabel?: 'Low'|'Medium'|'High'|'Extreme'|'Unknown';
-  callSkew?: 'Call Skew'|'Put Skew'|'Neutral';
-  optionsSentiment?: string;
-  unusualAtm?: 'Low'|'Medium'|'High';
-  unusualOtm?: 'Low'|'Medium'|'High';
-  unusualCombo?: string | null;
-  dataSource?: string;
+  /** 'live' = computed from real chain data; 'unavailable' = no listed options or sources unreachable. */
+  dataSource: 'live' | 'unavailable';
+  /** True when the lookup ran out of time: the client may ask again. */
+  pending?: boolean;
+  putCallRatioVol: string | null;
+  putCallRatioOI: string | null;
+  gammaExposure: number | null;
+  gammaLabel: OptionsAnalytics['gexLabel'];
+  callSkew: OptionsAnalytics['skewLabel'];
+  skew25: number | null;
+  optionsSentiment: OptionsAnalytics['flow'];
+  unusualAtm: Level | null;
+  unusualOtm: Level | null;
+  unusualAtmRatio: number | null;
+  unusualOtmRatio: number | null;
+  callVolume: number | null;
+  putVolume: number | null;
+  callOI: number | null;
+  putOI: number | null;
+  atmIv: number | null;
+  underlyingPrice: number | null;
+  expirations: string[];
+  oiSource: OptionsAnalytics['oiSource'];
+  asOf: string | null;
 };
 
-function classifyOptionsSentiment(pcVolRatio: number | null, totalVol: number, gex: number | null): string {
-  if (gex != null && isFinite(gex) && gex > 0 && pcVolRatio != null && pcVolRatio < 0.8 && totalVol > 0) return 'FOMO Buying';
-  if (pcVolRatio != null && pcVolRatio < 0.8) return 'Stealth Bull';
-  if (pcVolRatio != null && pcVolRatio > 1.3) return 'Put Storm';
-  return 'Neutral Flow';
+const unavailable = (symbol: string, pending = false): APIMetrics => ({
+  symbol, dataSource: 'unavailable', ...(pending ? { pending: true } : {}),
+  putCallRatioVol: null, putCallRatioOI: null, gammaExposure: null, gammaLabel: null,
+  callSkew: null, skew25: null, optionsSentiment: null,
+  unusualAtm: null, unusualOtm: null, unusualAtmRatio: null, unusualOtmRatio: null,
+  callVolume: null, putVolume: null, callOI: null, putOI: null,
+  atmIv: null, underlyingPrice: null, expirations: [], oiSource: null, asOf: null,
+});
+
+const ratio = (x: number | null): string | null => (x != null && isFinite(x) ? x.toFixed(2) : null);
+const round = (x: number | null, d: number): number | null => (x != null && isFinite(x) ? +x.toFixed(d) : null);
+
+function toApi(m: OptionsAnalytics): APIMetrics {
+  return {
+    symbol: m.symbol,
+    dataSource: 'live',
+    putCallRatioVol: ratio(m.putCallVolumeRatio),
+    putCallRatioOI: ratio(m.putCallOIRatio),
+    gammaExposure: m.gex != null && isFinite(m.gex) ? Math.round(m.gex) : null,
+    gammaLabel: m.gexLabel,
+    callSkew: m.skewLabel,
+    skew25: round(m.skew25, 1),
+    optionsSentiment: m.flow,
+    unusualAtm: m.unusualAtm,
+    unusualOtm: m.unusualOtm,
+    unusualAtmRatio: round(m.unusualAtmRatio, 2),
+    unusualOtmRatio: round(m.unusualOtmRatio, 2),
+    callVolume: m.callVolume,
+    putVolume: m.putVolume,
+    callOI: m.callOI,
+    putOI: m.putOI,
+    atmIv: round(m.atmIv, 4),
+    underlyingPrice: m.underlyingPrice,
+    expirations: m.expirations,
+    oiSource: m.oiSource,
+    asOf: m.asOf,
+  };
 }
 
-function levelFromShare(x: number | null | undefined): 'Low'|'Medium'|'High' {
-  if (x == null || !isFinite(x as number)) return 'Low';
-  const v = x as number;
-  if (v > 0.35) return 'High';
-  if (v > 0.2) return 'Medium';
-  return 'Low';
-}
+const MAX_SYMBOLS = 20;
+const CONCURRENCY = 5;
+const PER_SYMBOL_MS = 10_000;
+// Leave headroom under maxDuration so a slow upstream never turns into a 504.
+const DEADLINE_MS = 20_000;
 
 export async function GET(req: NextRequest) {
   const ip = getClientIp(req as unknown as Request);
@@ -44,54 +88,30 @@ export async function GET(req: NextRequest) {
 
   try {
     const url = new URL(req.url);
-    const symbol = url.searchParams.get('symbol')?.trim();
-    const symbolsCsv = url.searchParams.get('symbols')?.trim();
-    let symbols: string[] = [];
-    if (symbolsCsv) symbols = symbolsCsv.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
-    else if (symbol) symbols = [symbol.toUpperCase()];
-    if (!symbols.length) return NextResponse.json({ success: false, error: 'missing_symbol' }, { status: 400, headers: rateLimitHeaders(rl) });
-    // Safety cap
-    symbols = symbols.slice(0, 20);
-
-    const out: Record<string, APIMetrics> = {};
-    // Hard per-symbol budget — if upstream providers hang we still return an estimate
-    // so the dashboard widget never stays stuck on the spinner.
-    const PER_SYMBOL_BUDGET_MS = symbols.length === 1 ? 18_000 : 8_000;
-    for (const sym of symbols) {
-      const m = await Promise.race([
-        getOptionsMetrics(sym, 3),
-        new Promise<null>(resolve => setTimeout(() => resolve(null), PER_SYMBOL_BUDGET_MS)),
-      ]).catch(() => null) || getFallbackOptionsMetrics(sym);
-      if (!m) { out[sym] = { symbol: sym }; continue; }
-      const pcVol = m.putCallVolumeRatio;
-      const pcOI = m.putCallOIRatio;
-      const sentiment = classifyOptionsSentiment(pcVol, (m.totalCallVolume + m.totalPutVolume), m.gex);
-      // Build unusual combo once here (client no longer needs to reconstruct)
-      let unusualCombo: string | null = null;
-      const atmShare = m.atmVolumeShare;
-      const otmShare = m.otmVolumeShare;
-      if (atmShare != null || otmShare != null) {
-        const atmLevel = levelFromShare(atmShare);
-        const otmLevel = levelFromShare(otmShare);
-        unusualCombo = `${atmLevel} / ${otmLevel}`;
-      }
-      // Coerce ratios to string with 2 decimals; return null if no data (UI will handle as "—")
-      const pcVolStr = (pcVol != null && isFinite(pcVol)) ? pcVol.toFixed(2) : null;
-      const pcOIStr = (pcOI != null && isFinite(pcOI)) ? pcOI.toFixed(2) : null;
-      out[sym] = {
-        symbol: sym,
-        putCallRatioVol: pcVolStr,
-        putCallRatioOI: pcOIStr,
-        gammaExposure: m.gex,
-        gammaLabel: m.gexLabel,
-        callSkew: m.callSkew,
-        optionsSentiment: sentiment,
-        unusualAtm: levelFromShare(m.atmVolumeShare),
-        unusualOtm: levelFromShare(m.otmVolumeShare),
-        unusualCombo,
-        dataSource: m.dataSource || 'estimated'
-      };
+    const single = url.searchParams.get('symbol')?.trim();
+    const csv = url.searchParams.get('symbols')?.trim();
+    const raw = csv ? csv.split(',') : single ? [single] : [];
+    const symbols = Array.from(new Set(raw.map((s) => s.trim().toUpperCase()).filter(Boolean))).slice(0, MAX_SYMBOLS);
+    if (!symbols.length) {
+      return NextResponse.json({ success: false, error: 'missing_symbol' }, { status: 400, headers: rateLimitHeaders(rl) });
     }
+
+    const started = Date.now();
+    const out: Record<string, APIMetrics> = {};
+    let next = 0;
+    const worker = async () => {
+      while (next < symbols.length) {
+        const sym = symbols[next++];
+        const left = DEADLINE_MS - (Date.now() - started);
+        if (left <= 500) { out[sym] = unavailable(sym, true); continue; }
+        const m = await Promise.race([
+          getOptionsAnalytics(sym).catch(() => null),
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), Math.min(PER_SYMBOL_MS, left))),
+        ]);
+        out[sym] = m === 'timeout' ? unavailable(sym, true) : m ? toApi(m) : unavailable(sym);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, symbols.length) }, worker));
 
     return NextResponse.json({ success: true, data: out, asOf: new Date().toISOString() }, { headers: rateLimitHeaders(rl) });
   } catch (e: any) {

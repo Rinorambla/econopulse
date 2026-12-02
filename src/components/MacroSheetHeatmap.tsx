@@ -14,7 +14,7 @@ import type { TeCountry, TeIndicator } from '@/lib/te-catalog';
 
 type Cell = { a: string; v: number | null; f: string; p: string; period: string; tone: 'green' | 'red' | '' };
 type Row = { path: string; name: string; frequency: string; values: Record<string, Cell> };
-type Matrix = { months: string[]; rows: Row[]; updatedAt: string; stale?: boolean };
+type Matrix = { months: string[]; rows: Row[]; updatedAt: string; stale?: boolean; pending?: number };
 
 export const SHEET_COUNTRIES: Array<{ code: string; name: string }> = [
   { code: 'US', name: 'United States' }, { code: 'EU', name: 'Euro Area' }, { code: 'CN', name: 'China' },
@@ -52,19 +52,27 @@ export default function MacroSheetHeatmap({ fill, onChart }: { fill: boolean; on
 
   useEffect(() => {
     let alive = true;
+    let followUp: ReturnType<typeof setTimeout> | undefined;
+    let followUps = 0;
     const load = async (c: string) => {
       setData((d) => (typeof d[c] === 'object' ? d : { ...d, [c]: 'loading' }));
       try {
         const r = await fetch(`/api/country-history?country=${c}`, { cache: 'no-store', signal: AbortSignal.timeout(58000) });
         const j = await r.json();
         if (!alive) return;
-        if (j?.ok && Array.isArray(j.months) && Array.isArray(j.rows)) setData((d) => ({ ...d, [c]: { months: j.months, rows: j.rows, updatedAt: j.updatedAt, stale: !!j.stale } }));
+        if (j?.ok && Array.isArray(j.months) && Array.isArray(j.rows)) {
+          const pending = Number(j.pending) || 0;
+          setData((d) => ({ ...d, [c]: { months: j.months, rows: j.rows, updatedAt: j.updatedAt, stale: !!j.stale, pending } }));
+          // The server catches up a batch of indicators per call: keep asking
+          // until the sheet is complete.
+          if (pending > 0 && followUps++ < 12) followUp = setTimeout(() => load(c), 4000);
+        }
         else setData((d) => (typeof d[c] === 'object' ? d : { ...d, [c]: 'error' }));
       } catch { if (alive) setData((d) => (typeof d[c] === 'object' ? d : { ...d, [c]: 'error' })); }
     };
     load(country);
-    const id = setInterval(() => { if (!document.hidden) load(country); }, 10 * 60 * 1000);
-    return () => { alive = false; clearInterval(id); };
+    const id = setInterval(() => { if (!document.hidden) { followUps = 0; load(country); } }, 10 * 60 * 1000);
+    return () => { alive = false; clearInterval(id); clearTimeout(followUp); };
   }, [country]);
 
   const matrix = data[country];
@@ -151,6 +159,7 @@ export default function MacroSheetHeatmap({ fill, onChart }: { fill: boolean; on
           {mode === 'range' && <><span className="inline-flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-sky-400/70" /> low in range</span><span className="inline-flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-amber-500/70" /> high in range</span></>}
           {mode === 'change' && <><span className="inline-flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-400/70" /> rising</span><span className="inline-flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-red-400/70" /> falling</span></>}
           {mode === 'forecast' && <><span className="inline-flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-400/70" /> beat consensus</span><span className="inline-flex items-center gap-1"><i className="inline-block h-2.5 w-2.5 rounded-sm bg-red-400/70" /> missed</span></>}
+          {typeof matrix === 'object' && !!matrix.pending && <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-bold text-sky-300">UPDATING {matrix.pending} INDICATORS…</span>}
           {typeof matrix === 'object' && matrix.stale && <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-bold text-amber-300">LAST SAVED</span>}
         </div>
       </div>

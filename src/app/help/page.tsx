@@ -49,7 +49,7 @@ export default function HelpPage() {
 			{
 				category: "Market Data Terminal",
 				items: [
-					{ q: "What can the chart do?", a: "Professional charting: candles/line/area, 40+ indicators (customizable), drawing tools saved per symbol, compare overlays, ratio charts (SPY/QQQ), FRED macro series, premarket/after-hours data, live updating candles and a 2×2 multi-chart grid." },
+					{ q: "What can the chart do?", a: "Professional charting: candles/line/area, 40+ indicators (customizable), drawing tools saved per symbol that stay on the same candles when you change timeframe (with a magnet that snaps anchors to open/high/low/close), compare overlays, ratio charts (SPY/QQQ), FRED macro series, premarket/after-hours data, live updating candles and a 2×2 multi-chart grid." },
 					{ q: "How do I search for any instrument?", a: "Use the search bar: stocks, ETFs, indices, forex, crypto, futures across global exchanges, plus FRED macro series (CPI, Fed Funds, unemployment…). Type a name or ticker and pick from the live suggestions." },
 					{ q: "What is in the side panel?", a: "Three tabs: Watchlist (multiple lists, live quotes, alerts), News (live headlines for the active symbol) and Analysis (technical rating gauge, trend matrix, RSI/MACD/SMA posture and automatic support/resistance levels)." },
 					{ q: "How do price alerts work?", a: "Open a symbol, set an alert level from the chart menu and you'll get an in-app notification when the price crosses it." },

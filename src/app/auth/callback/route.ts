@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase-server';
 
-// Handles the OAuth redirect from Supabase (Apple, Google, etc).
+// Handles the OAuth redirect from Supabase (Google, etc).
 // Supabase redirects to this route with ?code=... and we exchange it
 // for a session cookie that the server can read.
 export async function GET(request: Request) {

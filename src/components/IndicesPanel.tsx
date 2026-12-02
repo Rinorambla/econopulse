@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import MarketHeatmap, { horizonsToPerf, usePerfMatrix, type HeatGroup } from '@/components/MarketHeatmap';
 
 interface IndexQuote {
   symbol: string;
@@ -9,17 +10,6 @@ interface IndexQuote {
   change: number;
   changePercent: number;
 }
-
-type TF = '1D' | '1W' | '1M' | '3M' | 'YTD' | '1Y';
-
-const TF_TO_RANGE: Record<TF, { range: string; interval: string }> = {
-  '1D': { range: '5d', interval: '1d' },
-  '1W': { range: '1mo', interval: '1d' },
-  '1M': { range: '3mo', interval: '1d' },
-  '3M': { range: '6mo', interval: '1d' },
-  'YTD': { range: '2y', interval: '1d' },
-  '1Y': { range: '2y', interval: '1d' },
-};
 
 interface IndexMeta {
   symbol: string;
@@ -155,168 +145,18 @@ const BOND_SERIES: { id: string; short: string; name: string; flag: string }[] =
   { id: 'AU10Y', short: 'AU 10Y', name: 'Australia', flag: '🇦🇺' },
 ];
 
-function GovBondsCard() {
-  const [rows, setRows] = useState<Record<string, { yield: number; deltaBp: number | null }>>({});
-  const [spread, setSpread] = useState<{ btpBund: number | null; us2s10s: number | null }>({ btpBund: null, us2s10s: null });
-  useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      try {
-        const r = await fetch('/api/world-bonds', { cache: 'no-store', signal: AbortSignal.timeout(20000) });
-        if (!r.ok) return;
-        const j = await r.json();
-        const list: Array<{ id: string; yield: number; deltaBp: number | null }> = Array.isArray(j?.quotes) ? j.quotes : [];
-        if (!alive || !list.length) return;
-        setRows(prevRows => {
-          const map = { ...prevRows };
-          for (const q of list) map[q.id] = { yield: q.yield, deltaBp: q.deltaBp };
-          return map;
-        });
-        const by = Object.fromEntries(list.map(q => [q.id, q.yield]));
-        setSpread({
-          btpBund: by.IT10Y != null && by.DE10Y != null ? (by.IT10Y - by.DE10Y) * 100 : null,
-          us2s10s: by.US10Y != null && by.US2Y != null ? (by.US10Y - by.US2Y) * 100 : null,
-        });
-      } catch { /* keep previous values */ }
-    };
-    load();
-    const id = setInterval(() => { if (!document.hidden) load(); }, 2 * 60 * 1000);
-    return () => { alive = false; clearInterval(id); };
-  }, []);
-  return (
-    <div>
-      <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-[#1e293b]">
-        <div className="flex items-center gap-1.5">
-          <span className="text-base">🏛️</span>
-          <h4 className="text-xs font-bold text-white uppercase tracking-wide">Govt Bonds · Yields</h4>
-        </div>
-        <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400" />
-      </div>
-      <div className="space-y-1">
-        {BOND_SERIES.map((b) => {
-          const r = rows[b.id];
-          const up = r?.deltaBp != null && r.deltaBp >= 0;
-          return (
-            <div key={b.id} className="flex items-center justify-between text-[10px] border-b border-slate-800/40 last:border-0 py-0.5">
-              <div className="min-w-0 flex-1 flex items-center gap-1.5">
-                <span className="text-[11px]" aria-hidden>{b.flag}</span>
-                <div className="min-w-0">
-                  <div className="text-white font-semibold truncate">{b.short}</div>
-                  <div className="text-[9px] text-gray-500 truncate">{b.name}</div>
-                </div>
-              </div>
-              <div className="text-right ml-2">
-                <div className="text-gray-200 tabular-nums">{r ? `${r.yield.toFixed(2)}%` : '—'}</div>
-                <div className={`tabular-nums font-semibold ${r?.deltaBp == null ? 'text-gray-500' : up ? 'text-red-400' : 'text-emerald-400'}`}>
-                  {r?.deltaBp == null ? '—' : `${up ? '+' : ''}${r.deltaBp.toFixed(0)} bp`}
-                </div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      <div className="mt-1.5 pt-1 border-t border-[#1e293b] grid grid-cols-2 gap-2 text-[9px]">
-        <div className="flex items-center justify-between">
-          <span className="text-gray-500 uppercase tracking-wide">BTP–Bund</span>
-          <span className="text-gray-200 tabular-nums font-semibold">{spread.btpBund == null ? '—' : `${spread.btpBund.toFixed(0)} bp`}</span>
-        </div>
-        <div className="flex items-center justify-between">
-          <span className="text-gray-500 uppercase tracking-wide">US 2s10s</span>
-          <span className={`tabular-nums font-semibold ${spread.us2s10s == null ? 'text-gray-200' : spread.us2s10s < 0 ? 'text-red-400' : 'text-gray-200'}`}>{spread.us2s10s == null ? '—' : `${spread.us2s10s > 0 ? '+' : ''}${spread.us2s10s.toFixed(0)} bp`}</span>
-        </div>
-      </div>
-    </div>
-  );
-}
+interface BondQuote { yield: number; deltaBp: number | null }
 
-function startOfYearTs(): number {
-  const d = new Date();
-  return new Date(d.getFullYear(), 0, 1).getTime();
-}
-
-function pickReferenceClose(bars: Array<{ time: number; close: number }>, tf: TF): number | null {
-  if (!bars || bars.length === 0) return null;
-  if (tf === '1D') return bars.length >= 2 ? bars[bars.length - 2].close : null;
-  if (tf === 'YTD') {
-    const soy = startOfYearTs();
-    const ref = bars.find(b => b.time >= soy);
-    return ref ? ref.close : bars[0].close;
-  }
-  const daysBack: Record<TF, number> = { '1D': 1, '1W': 5, '1M': 21, '3M': 63, 'YTD': 0, '1Y': 252 };
-  const idx = Math.max(0, bars.length - 1 - daysBack[tf]);
-  return bars[idx]?.close ?? bars[0].close;
-}
-
-function RegionCard({ region, quotes, perf, tf }: {
-  region: RegionGroup;
-  quotes: Record<string, IndexQuote>;
-  perf: Record<string, number | null>;
-  tf: TF;
-}) {
-  // Resolve quote + timeframe % for each row first so bars can share one scale.
-  const rows = region.items.map(meta => {
-    const primary = quotes[meta.symbol.toUpperCase()];
-    const fb = meta.fallback ? quotes[meta.fallback.toUpperCase()] : undefined;
-    const q = primary && isFinite(primary.price) && primary.price > 0 ? primary : fb;
-    let cp: number | null;
-    if (tf === '1D') {
-      cp = q && isFinite(q.changePercent) ? q.changePercent : null;
-    } else {
-      const keys = [q?.symbol?.toUpperCase(), meta.symbol.toUpperCase(), meta.fallback?.toUpperCase()].filter(Boolean) as string[];
-      let v: number | null | undefined;
-      for (const k of keys) { if (perf[k] != null) { v = perf[k]; break; } }
-      cp = typeof v === 'number' && isFinite(v) ? v : null;
-    }
-    return { meta, q, cp };
-  });
-  const maxAbs = Math.max(...rows.map(r => Math.abs(r.cp ?? 0)), 0.01);
-  return (
-    <div className="px-3 py-2">
-      <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-[#1e293b]">
-        <div className="flex items-center gap-1.5">
-          <span className="text-base">{region.icon}</span>
-          <h4 className="text-xs font-bold text-white uppercase tracking-wide">{region.label}</h4>
-        </div>
-        <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400" />
-      </div>
-      <div className="space-y-1">
-        {rows.map(({ meta, q, cp }) => {
-          const isVix = ['VIX', 'VVIX', 'V2X', 'MOVE'].includes(meta.short);
-          const positive = cp != null && cp >= 0;
-          const good = isVix ? !positive : positive;
-          const colorClass = cp == null ? 'text-gray-500' : good ? 'text-emerald-400' : 'text-red-400';
-          const barW = cp == null ? 0 : Math.max(3, (Math.abs(cp) / maxAbs) * 100);
-          return (
-            <div key={meta.symbol} className="flex items-center gap-1.5 text-[10px] border-b border-slate-800/40 last:border-0 py-1">
-              <span className="text-[11px] shrink-0" aria-hidden>{meta.flag}</span>
-              <div className="w-16 shrink-0 min-w-0">
-                <div className="text-white font-semibold truncate">{meta.short}</div>
-                <div className="text-[8.5px] text-gray-500 truncate">{meta.name}</div>
-              </div>
-              <div className="flex-1 h-3 bg-white/[0.03] rounded-sm overflow-hidden">
-                <div
-                  className={`h-full rounded-sm transition-all ${cp == null ? '' : good ? 'bg-emerald-500/50' : 'bg-red-500/50'}`}
-                  style={{ width: `${barW}%` }}
-                />
-              </div>
-              <div className="text-right ml-1 w-[74px] shrink-0">
-                <div className="text-gray-200 tabular-nums leading-tight">{q ? fmtPrice(q.price) : '—'}</div>
-                <div className={`tabular-nums font-semibold leading-tight ${colorClass}`}>
-                  {cp == null ? '—' : `${positive ? '+' : ''}${cp.toFixed(2)}%`}
-                </div>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
+// Volatility gauges fall when markets calm down, so their colours are flipped;
+// they also move several times more than an index, hence the wider range.
+const ROW_TUNING: Record<string, { invert?: boolean; scale?: number }> = {
+  VIX: { invert: true, scale: 4 },
+  DXY: { scale: 0.3 },
+};
 
 export default function IndicesPanel() {
   const [quotes, setQuotes] = useState<Record<string, IndexQuote>>({});
-  const [perf, setPerf] = useState<Record<string, number | null>>({});
-  const [tf, setTf] = useState<TF>('1D');
+  const [bonds, setBonds] = useState<Record<string, BondQuote>>({});
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
 
@@ -328,6 +168,7 @@ export default function IndicesPanel() {
     }));
     return Array.from(new Set(s));
   }, []);
+  const matrix = usePerfMatrix(allSymbols);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -364,68 +205,88 @@ export default function IndicesPanel() {
     return () => { ctrl.abort(); clearInterval(id); };
   }, [allSymbols]);
 
+  // Government bond yields (intraday via /api/world-bonds)
   useEffect(() => {
-    if (tf === '1D') { setPerf({}); return; }
-    const ctrl = new AbortController();
-    const { range, interval } = TF_TO_RANGE[tf];
-    (async () => {
+    let alive = true;
+    const load = async () => {
       try {
-        // yahoo-history caps at 15 symbols per call — fetch in parallel chunks.
-        const chunks: string[][] = [];
-        for (let i = 0; i < allSymbols.length; i += 15) chunks.push(allSymbols.slice(i, i + 15));
-        const payloads = await Promise.all(chunks.map(async (chunk) => {
-          const res = await fetch(`/api/yahoo-history?symbols=${encodeURIComponent(chunk.join(','))}&range=${range}&interval=${interval}`, { cache: 'no-store', signal: ctrl.signal });
-          if (!res.ok) return [];
-          const json = await res.json();
-          return json.ok && Array.isArray(json.data) ? json.data : [];
-        }));
-        const map: Record<string, number | null> = {};
-        payloads.flat().forEach((h: any) => {
-          if (!h?.bars?.length) { map[String(h.symbol).toUpperCase()] = null; return; }
-          const last = h.bars[h.bars.length - 1].close;
-          const ref = pickReferenceClose(h.bars, tf);
-          map[String(h.symbol).toUpperCase()] = ref && isFinite(ref) && ref > 0 ? ((last - ref) / ref) * 100 : null;
+        const r = await fetch('/api/world-bonds', { cache: 'no-store', signal: AbortSignal.timeout(20000) });
+        if (!r.ok) return;
+        const j = await r.json();
+        const list: Array<{ id: string; yield: number; deltaBp: number | null }> = Array.isArray(j?.quotes) ? j.quotes : [];
+        if (!alive || !list.length) return;
+        setBonds(prev => {
+          const map = { ...prev };
+          for (const q of list) map[q.id] = { yield: q.yield, deltaBp: q.deltaBp };
+          return map;
         });
-        setPerf(map);
-      } catch { /* ignore */ }
-    })();
-    return () => ctrl.abort();
-  }, [tf, allSymbols]);
+      } catch { /* keep previous values */ }
+    };
+    load();
+    const id = setInterval(() => { if (!document.hidden) load(); }, 2 * 60 * 1000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
 
-  const tfs: TF[] = ['1D', '1W', '1M', '3M', 'YTD', '1Y'];
+  const groups = useMemo<HeatGroup[]>(() => {
+    const regions: HeatGroup[] = REGIONS.map(region => ({
+      key: region.key,
+      label: region.label,
+      icon: region.icon,
+      rows: region.items.map(meta => {
+        const primary = quotes[meta.symbol.toUpperCase()];
+        const fb = meta.fallback ? quotes[meta.fallback.toUpperCase()] : undefined;
+        const q = primary && isFinite(primary.price) && primary.price > 0 ? primary : fb;
+        // History follows the same instrument as the quote (index first, proxy ETF otherwise).
+        const keys = [q?.symbol?.toUpperCase(), meta.symbol.toUpperCase(), meta.fallback?.toUpperCase()].filter(Boolean) as string[];
+        const h = keys.map(k => matrix[k]).find(Boolean);
+        return {
+          id: meta.symbol,
+          short: meta.short,
+          name: meta.name,
+          flag: meta.flag,
+          priceText: q ? fmtPrice(q.price) : h ? fmtPrice(h.last) : '—',
+          perf: horizonsToPerf(h, q && isFinite(q.changePercent) ? q.changePercent : null),
+          ...ROW_TUNING[meta.short],
+        };
+      }),
+    }));
+    const bondGroup: HeatGroup = {
+      key: 'govt-bonds',
+      label: 'Govt Bonds · Yields',
+      icon: '🏛️',
+      unit: 'bp',
+      dailyOnly: true,
+      rows: BOND_SERIES.map(b => {
+        const r = bonds[b.id];
+        return {
+          id: b.id,
+          short: b.short,
+          name: `${b.name} ${b.short}`,
+          flag: b.flag,
+          priceText: r ? `${r.yield.toFixed(2)}%` : '—',
+          perf: { '1D': r?.deltaBp ?? null },
+          invert: true, // a rising yield means falling bond prices
+        };
+      }),
+    };
+    return [...regions, bondGroup];
+  }, [quotes, matrix, bonds]);
+
+  const btpBund = bonds.IT10Y && bonds.DE10Y ? (bonds.IT10Y.yield - bonds.DE10Y.yield) * 100 : null;
+  const us2s10s = bonds.US10Y && bonds.US2Y ? (bonds.US10Y.yield - bonds.US2Y.yield) * 100 : null;
 
   return (
     <div className="p-3">
-      <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
-        <div className="text-[10px] text-gray-400">
-          Performance: <span className="text-white font-semibold">{tf}</span>
-          {loading && <span className="ml-2 text-gray-600">loading…</span>}
-          {err && <span className="ml-2 text-red-400">err</span>}
-        </div>
-        <div className="inline-flex rounded-md bg-slate-900/60 border border-slate-800 p-0.5 gap-0.5">
-          {tfs.map(t => (
-            <button
-              key={t}
-              onClick={() => setTf(t)}
-              className={`text-[10px] px-2 py-0.5 rounded font-semibold transition-colors ${tf === t ? 'bg-blue-500 text-white' : 'text-gray-400 hover:text-white hover:bg-slate-800'}`}
-            >
-              {t}
-            </button>
-          ))}
-        </div>
-      </div>
-      {/* One unified list: all region groups flow inside a single card. */}
-      <div className="bg-white/[0.02] border border-[#1e293b] rounded-lg">
-        <div className="columns-1 md:columns-2 xl:columns-3 gap-0 [column-fill:_balance]">
-          {REGIONS.map(region => (
-            <div key={region.key} className="break-inside-avoid">
-              <RegionCard region={region} quotes={quotes} perf={perf} tf={tf} />
-            </div>
-          ))}
-          <div className="break-inside-avoid px-3 py-2">
-            <GovBondsCard />
-          </div>
-        </div>
+      <MarketHeatmap groups={groups} loading={loading} error={err} />
+      <div className="mt-1 pt-2 border-t border-[#1e293b] flex items-center gap-4 text-[10px]">
+        <span>
+          <span className="text-gray-500 uppercase tracking-wide">BTP–Bund </span>
+          <span className="text-gray-200 tabular-nums font-semibold">{btpBund == null ? '—' : `${btpBund.toFixed(0)} bp`}</span>
+        </span>
+        <span>
+          <span className="text-gray-500 uppercase tracking-wide">US 2s10s </span>
+          <span className={`tabular-nums font-semibold ${us2s10s != null && us2s10s < 0 ? 'text-red-400' : 'text-gray-200'}`}>{us2s10s == null ? '—' : `${us2s10s > 0 ? '+' : ''}${us2s10s.toFixed(0)} bp`}</span>
+        </span>
       </div>
     </div>
   );

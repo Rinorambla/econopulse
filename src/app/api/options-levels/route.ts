@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getPolygonClient } from '@/lib/polygonFinance';
+import { fetchOccOpenInterest, impliedVol } from '@/lib/options-chain';
 
 export const runtime = 'nodejs';
 export const maxDuration = 30;
@@ -1016,10 +1017,15 @@ export async function GET(req: NextRequest) {
                 if (!isFinite(strike) || strike <= 0) continue;
                 const oi = Number(o?.openInterest) || 0;
                 const vol = Number(o?.volume) || 0;
-                const iv = Number(o?.impliedVolatility) || 0;
                 const last = Number(o?.lastPrice) || 0;
                 const bid = Number(o?.bid) || 0;
                 const ask = Number(o?.ask) || 0;
+                let iv = Number(o?.impliedVolatility) || 0;
+                // Without a live bid/ask (overnight) Yahoo's IV is a placeholder:
+                // re-derive it from the last traded price instead.
+                if (!(bid > 0 && ask > 0) || iv < 0.03 || iv > 4) {
+                  iv = (underlyingPrice > 0 ? impliedVol(last, underlyingPrice, strike, T, cType === 'calls') : null) ?? 0;
+                }
                 const gamma = (underlyingPrice > 0 && iv > 0 && T > 0)
                   ? bsGamma(underlyingPrice, strike, T, iv)
                   : 0;
@@ -1048,6 +1054,22 @@ export async function GET(req: NextRequest) {
                   implied_volatility: iv,
                 });
               }
+            }
+          }
+          // Yahoo blanks open interest between the US close and the next
+          // pre-market, which emptied the walls and max pain. Official OCC
+          // figures fill the gap for the same series.
+          const oiPopulated = yContracts.filter(c => c.openInterest > 0).length >= yContracts.length * 0.4;
+          if (yContracts.length && !oiPopulated) {
+            const occ = await fetchOccOpenInterest(symbol, 6000);
+            if (occ) {
+              const occMap = new Map(occ.map(r => [`${r.exp}|${r.strike}`, r]));
+              yContracts.forEach((c, i) => {
+                const r = occMap.get(`${c.expiration}|${c.strike}`);
+                const oi = r ? (c.contractType === 'call' ? r.callOI : r.putOI) : 0;
+                c.openInterest = oi;
+                yRaw[i].open_interest = oi;
+              });
             }
           }
           if (yContracts.length) {

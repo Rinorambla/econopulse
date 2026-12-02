@@ -6,8 +6,16 @@ let cache: { crumb: string; cookie: string; ts: number } | null = null;
 const TTL = 30 * 60 * 1000;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
 
+// Concurrent callers share one handshake instead of each opening their own.
+let inflight: Promise<{ crumb: string; cookie: string } | null> | null = null;
+
 export async function getYahooCrumb(): Promise<{ crumb: string; cookie: string } | null> {
   if (cache && (Date.now() - cache.ts) < TTL) return { crumb: cache.crumb, cookie: cache.cookie };
+  if (!inflight) inflight = requestYahooCrumb().finally(() => { inflight = null; });
+  return inflight;
+}
+
+async function requestYahooCrumb(): Promise<{ crumb: string; cookie: string } | null> {
   try {
     const r1 = await fetch('https://fc.yahoo.com/', {
       signal: AbortSignal.timeout(4000),

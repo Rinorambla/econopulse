@@ -28,6 +28,18 @@ function fmtCountdown(ms: number): string {
   return `${m}m`;
 }
 
+// Events that never carry a figure: they get a label instead of empty cells.
+function eventKind(name: string): string | null {
+  if (/\bspeech\b|\bspeaks\b|testif|press conference|\bremarks\b/i.test(name)) return 'Speech';
+  if (/\bholiday\b/i.test(name)) return 'Holiday';
+  if (/\bminutes\b|\breport\b|\breview\b|\bbulletin\b|\bstatement\b|\boutlook\b|summary of opinions|beige book|\bmeeting\b|\bsummit\b/i.test(name)) return 'Report';
+  if (/\bauction\b/i.test(name)) return 'Auction';
+  return null;
+}
+
+// For these a reading above forecast is the weak outcome.
+const LOWER_IS_BETTER = /unemployment|jobless|job cuts|bankruptc|delinquen/i;
+
 const dayLabel = (iso: string, today: string) =>
   iso === today ? 'Today' : new Date(iso + 'T00:00:00Z').toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', timeZone: 'UTC' });
 
@@ -99,9 +111,11 @@ export function EventHistory({ eventPath }: { eventPath: string }) {
                 {rows.map((r, i) => (
                   <tr key={`${r.date}-${i}`} className="border-t border-slate-800/50">
                     <td className="whitespace-nowrap py-1 pl-2 pr-2 text-gray-400">{r.period || new Date(r.date).toLocaleDateString('en-US', { month: 'short', year: 'numeric' })}</td>
-                    <td className={`whitespace-nowrap px-2 py-1 text-right font-bold ${r.tone === 'green' ? 'text-emerald-400' : r.tone === 'red' ? 'text-red-400' : 'text-gray-100'}`}>{r.actual || '—'}</td>
-                    <td className="whitespace-nowrap px-2 py-1 text-right text-gray-400">{r.forecast || '—'}</td>
-                    <td className="whitespace-nowrap py-1 pl-2 pr-2 text-right text-gray-500">{r.previous || '—'}</td>
+                    <td className={`whitespace-nowrap px-2 py-1 text-right font-bold ${r.tone === 'green' ? 'text-emerald-400' : r.tone === 'red' ? 'text-red-400' : 'text-gray-100'}`}>
+                      {/\d/.test(r.actual) ? r.actual : <span className="font-mono text-[9px] font-normal uppercase tracking-wider text-amber-400/70">not published</span>}
+                    </td>
+                    <td className="whitespace-nowrap px-2 py-1 text-right text-gray-400">{r.forecast}</td>
+                    <td className="whitespace-nowrap py-1 pl-2 pr-2 text-right text-gray-500">{r.previous}</td>
                   </tr>
                 ))}
               </tbody>
@@ -248,7 +262,10 @@ export default function MacroCalendarPanel({ fill, onChart }: { fill: boolean; o
                     const past = at < now;
                     const isNext = nextHigh?.id === e.id;
                     const a = num(e.actual), f = num(e.forecast) ?? num(e.previous);
-                    const tone = has && a != null && f != null && a !== f ? (a > f ? 'text-emerald-400' : 'text-red-400') : 'text-gray-100';
+                    const beat = a != null && f != null && a !== f ? (LOWER_IS_BETTER.test(e.event) ? a < f : a > f) : null;
+                    const tone = has && beat != null ? (beat ? 'text-emerald-400' : 'text-red-400') : 'text-gray-100';
+                    const kind = eventKind(e.event);
+                    const noFigures = !has && !e.forecast && !e.previous;
                     const isOpen = open === e.id;
                     const canOpen = !!e.url;
                     return (
@@ -275,9 +292,26 @@ export default function MacroCalendarPanel({ fill, onChart }: { fill: boolean; o
                               >chart</button>
                             ) : null; })()}
                           </td>
-                          <td className={`whitespace-nowrap px-2 py-1.5 text-right font-bold ${tone}`}>{has ? e.actual : <span className="font-normal text-gray-600">—</span>}</td>
-                          <td className="whitespace-nowrap px-2 py-1.5 text-right text-gray-400">{e.forecast || '—'}</td>
-                          <td className="whitespace-nowrap py-1.5 pl-2 pr-3 text-right text-gray-500">{e.previous || '—'}</td>
+                          {kind && noFigures ? (
+                            <td colSpan={3} className="whitespace-nowrap py-1.5 pl-2 pr-3 text-right">
+                              <span className="rounded border border-slate-700 px-1.5 py-px font-mono text-[9px] uppercase tracking-wider text-gray-500">{kind}{past ? '' : ` · in ${fmtCountdown(at - now)}`}</span>
+                            </td>
+                          ) : (
+                            <>
+                              <td className={`whitespace-nowrap px-2 py-1.5 text-right font-bold ${tone}`}>
+                                {has ? e.actual : past ? (
+                                  // Released on schedule but the figure has not reached the feed (or was never published).
+                                  <span className="font-mono text-[9px] font-normal uppercase tracking-wider text-amber-400/70" title="The figure has not been published by the data provider">
+                                    {now - at < 6 * 3600 * 1000 ? 'awaited' : 'not published'}
+                                  </span>
+                                ) : (
+                                  <span className="font-mono text-[10px] font-normal text-gray-500" title="Time to release">in {fmtCountdown(at - now)}</span>
+                                )}
+                              </td>
+                              <td className="whitespace-nowrap px-2 py-1.5 text-right text-gray-400">{e.forecast}</td>
+                              <td className="whitespace-nowrap py-1.5 pl-2 pr-3 text-right text-gray-500">{e.previous}</td>
+                            </>
+                          )}
                         </tr>
                         {isOpen && (
                           <tr className="border-t border-slate-800/40 bg-slate-950/60">
@@ -297,7 +331,7 @@ export default function MacroCalendarPanel({ fill, onChart }: { fill: boolean; o
         <span><span className="inline-block h-1.5 w-1.5 rounded-full bg-red-400 align-middle" /> high</span>
         <span><span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-400 align-middle" /> medium</span>
         <span><span className="inline-block h-1.5 w-1.5 rounded-full bg-slate-600 align-middle" /> low</span>
-        <span>· {events.length} events · {released} released · times in your local zone · actual green/red vs forecast · click a row for history · live refresh every 3 min</span>
+        <span>· {events.length} events · {released} released · times in your local zone · actual green/red vs forecast (or previous) · blank = no consensus · click a row for history · live refresh every 3 min</span>
       </div>
     </div>
   );

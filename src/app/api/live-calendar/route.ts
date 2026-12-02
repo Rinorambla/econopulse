@@ -47,6 +47,44 @@ function etToIso(date: string, time?: string): string {
   return new Date(guess.getTime() - tzOffsetMinutes('America/New_York', guess) * 60000).toISOString();
 }
 
+// The schedule feed files national euro-area releases under "Euro Area" with a
+// demonym prefix ("German CPI m/m"): map those back to their own country.
+const EZ_PREFIX: Array<[RegExp, string]> = [
+  [/^german\s+/i, 'DE'], [/^french\s+/i, 'FR'], [/^italian\s+/i, 'IT'], [/^spanish\s+/i, 'ES'],
+];
+const normEvent = (s: string) => s.toLowerCase().replace(/\b(flash|prelim(inary)?|final|revised)\b\.?/g, '').replace(/[^a-z0-9]+/g, '');
+
+type SchedEvent = { date: string; time?: string; region: string; event: string; importance: 'High' | 'Medium' | 'Low'; actual?: string; forecast?: string; previous?: string };
+
+/** Fill forecast / previous the live provider left blank from the schedule
+ *  feed, for the same country + event released within two hours. Actuals are
+ *  never taken from it (the schedule feed carries none). */
+function fillFromSchedule(out: LiveCalEvent[], sched: SchedEvent[]): void {
+  const index = new Map<string, Array<{ at: number; forecast: string; previous: string }>>();
+  for (const s of sched) {
+    if (!s?.date || !s?.event || (!s.forecast && !s.previous)) continue;
+    let code = FF_CODE[String(s.region || '').toLowerCase()] || '';
+    let name = s.event;
+    if (code === 'EU') {
+      const hit = EZ_PREFIX.find(([re]) => re.test(name));
+      if (hit) { code = hit[1]; name = name.replace(hit[0], ''); }
+    }
+    if (!code) continue;
+    const key = `${code}|${normEvent(name)}`;
+    const list = index.get(key) || [];
+    list.push({ at: Date.parse(etToIso(s.date, s.time)), forecast: s.forecast || '', previous: s.previous || '' });
+    index.set(key, list);
+  }
+  for (const e of out) {
+    if (e.source !== 'live' || (e.forecast && e.previous)) continue;
+    const at = Date.parse(e.ts);
+    const match = index.get(`${e.code}|${normEvent(e.event)}`)?.find((c) => Math.abs(c.at - at) <= 2 * 3600 * 1000);
+    if (!match) continue;
+    if (!e.forecast) e.forecast = match.forecast;
+    if (!e.previous) e.previous = match.previous;
+  }
+}
+
 export async function GET(req: NextRequest) {
   const ip = getClientIp(req as unknown as Request);
   const rl = rateLimit(`live-cal:${ip}`, 60, 60_000);
@@ -81,11 +119,13 @@ export async function GET(req: NextRequest) {
     });
   }
 
+  fillFromSchedule(out, sched as SchedEvent[]);
+
   // Schedule events only for days the live window doesn't cover.
   const liveDays = new Set(out.map((e) => e.date));
   const lastLive = out.length ? out.map((e) => e.date).sort().at(-1)! : '';
   let i = 0;
-  for (const s of sched as Array<{ date: string; time?: string; region: string; event: string; importance: 'High' | 'Medium' | 'Low'; actual?: string; forecast?: string; previous?: string }>) {
+  for (const s of sched as SchedEvent[]) {
     if (!s?.date || liveDays.has(s.date) || s.date <= lastLive) continue;
     const code = FF_CODE[String(s.region || '').toLowerCase()] || String(s.region || '').slice(0, 2).toUpperCase();
     out.push({

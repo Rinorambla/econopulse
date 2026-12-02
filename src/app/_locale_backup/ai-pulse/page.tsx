@@ -1209,7 +1209,7 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
 
             {/* ─── ROW 2.5: Global Indices (US + International) with logos ─── */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-2">
-              <Panel title="Global Indices" className="lg:col-span-12 min-h-[260px]">
+              <Panel title="Global Indices" badge="HEAT MAP" className="lg:col-span-12 min-h-[260px]">
                 <IndicesPanel />
               </Panel>
             </div>
@@ -1218,7 +1218,7 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-2">
 
               {/* CROSS-ASSET TILES — commodities, bonds, crypto, forex (with timeframe selector) */}
-              <Panel title="Cross-Asset Markets" className="lg:col-span-12 min-h-[280px]">
+              <Panel title="Cross-Asset Markets" badge="HEAT MAP" className="lg:col-span-12 min-h-[280px]">
                 <div className="p-3">
                   <CrossAssetTiles />
                 </div>

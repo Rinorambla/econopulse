@@ -77,6 +77,55 @@ interface DashboardResponse {
 	lastUpdated: string;
 }
 
+// Options analytics for one ticker, computed server-side from real chain data
+// (OCC open interest + Yahoo chains). 'unavailable' = no listed options / no data.
+type OptMetrics = {
+	dataSource: 'live'|'unavailable';
+	putCallRatioVol: string|null;
+	putCallRatioOI: string|null;
+	gammaExposure: number|null;
+	gammaLabel: 'Low'|'Medium'|'High'|'Extreme'|null;
+	callSkew: 'Call Skew'|'Put Skew'|'Neutral'|null;
+	skew25: number|null;
+	optionsSentiment: string|null;
+	unusualAtm: 'Low'|'Medium'|'High'|null;
+	unusualOtm: 'Low'|'Medium'|'High'|null;
+	unusualAtmRatio: number|null;
+	unusualOtmRatio: number|null;
+	callVolume: number|null;
+	putVolume: number|null;
+	callOI: number|null;
+	putOI: number|null;
+	atmIv: number|null;
+	expirations: string[];
+	oiSource: 'occ'|'yahoo'|null;
+	asOf: string|null;
+};
+
+// Rows of the current view whose options analytics load automatically.
+const OPTS_ROWS = 160;
+// US-listed equity/ETF tickers only (crypto pairs, FX and foreign listings have no options chain).
+const isOptionable = (t: string) => /^[A-Z]{1,5}([.\-][A-Z])?$/.test(t);
+
+const num = (v: string|null) => (v != null && isFinite(parseFloat(v)) ? parseFloat(v) : null);
+const OPT_SORT: Record<string, (o: OptMetrics) => number|null> = {
+	optionsSentiment: o => num(o.putCallRatioVol),
+	putCallRatio: o => num(o.putCallRatioVol),
+	putCallOI: o => num(o.putCallRatioOI),
+	gammaRisk: o => o.gammaExposure,
+	otmSkew: o => o.skew25,
+	unusualAtm: o => o.unusualAtmRatio,
+	unusualOtm: o => o.unusualOtmRatio,
+};
+
+// Signed dollar gamma, e.g. "+$1.25B" / "−$340M".
+const fmtGex = (gex: number) => {
+	const abs = Math.abs(gex);
+	const body = abs >= 1e9 ? `${(abs / 1e9).toFixed(2)}B` : abs >= 1e6 ? `${(abs / 1e6).toFixed(0)}M` : `${(abs / 1e3).toFixed(0)}K`;
+	return `${gex >= 0 ? '+' : '−'}$${body}`;
+};
+const fmtInt = (x: number|null|undefined) => (x == null ? '—' : Math.round(x).toLocaleString('en-US'));
+
 export default function DashboardPage() {
 	const [data, setData] = useState<MarketData[]>([]);
 	const [summary, setSummary] = useState<DashboardResponse['summary'] | null>(null);
@@ -109,19 +158,11 @@ export default function DashboardPage() {
 	const SentimentPanel = useMemo(() => dynamic(() => import('@/components/SentimentPanel'), { ssr: false, loading: () => <div className="bg-slate-800 border border-slate-700 rounded p-3 text-[11px] text-gray-400">Loading sentiment…</div> }), [])
 
 
-	// Options metrics enrichment (precise OI / P-C / GEX / Skew)
-	const [optsByTicker, setOptsByTicker] = useState<Record<string, {
-		putCallRatioVol?: string|null;
-		putCallRatioOI?: string|null;
-		gammaExposure?: number|null;
-		gammaLabel?: 'Low'|'Medium'|'High'|'Extreme'|'Unknown';
-		callSkew?: 'Call Skew'|'Put Skew'|'Neutral';
-		optionsSentiment?: string;
-		unusualAtm?: 'Low'|'Medium'|'High';
-		unusualOtm?: 'Low'|'Medium'|'High';
-		unusualCombo?: string|null;
-		dataSource?: string;
-	}>>({});
+	const [optsByTicker, setOptsByTicker] = useState<Record<string, OptMetrics>>({});
+	// Tickers already asked for, so overlapping effect runs never request one twice.
+	const optsRequested = useRef<Set<string>>(new Set());
+	const optsRetries = useRef(0);
+	const [optsRetryTick, setOptsRetryTick] = useState(0);
 	useEffect(() => {
 		// Charts are now opt-in via the "Show charts" toggle to keep dashboard fitting one screen.
 		// No auto-mount on scroll.
@@ -290,6 +331,16 @@ export default function DashboardPage() {
 			return true;
 		}).sort((a,b)=> {
 			const dir = sortDir === 'asc' ? 1 : -1;
+			const optGetter = OPT_SORT[sortKey];
+			if (optGetter) {
+				// Rows without options data always sink to the bottom.
+				const oa = optsByTicker[a.ticker], ob = optsByTicker[b.ticker];
+				const va = oa ? optGetter(oa) : null, vb = ob ? optGetter(ob) : null;
+				if (va == null && vb == null) return 0;
+				if (va == null) return 1;
+				if (vb == null) return -1;
+				return (va - vb) * dir;
+			}
 			const map: Record<string, (x: typeof a) => number|string> = {
 				performance: (x)=>parsePerf(x.performance),
 				volume: (x)=>parseVolume(x.volume),
@@ -302,50 +353,41 @@ export default function DashboardPage() {
 			if (typeof av === 'number' && typeof bv === 'number') return (av - bv)*dir;
 			return String(av).localeCompare(String(bv))*dir;
 		});
-	}, [enrichedData, selectedSector, selectedMarket, searchTerm, minVolume, perfMin, perfMax, sortKey, sortDir]);
+	// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [enrichedData, selectedSector, selectedMarket, searchTerm, minVolume, perfMin, perfMax, sortKey, sortDir, OPT_SORT[sortKey] ? optsByTicker : null]);
 
-	// Fetch precise options metrics for the first slice of filtered rows
+	// Load options analytics for the top rows of the current view, 20 tickers per call.
 	useEffect(() => {
 		let abort = false;
-		const sleep = (ms:number)=> new Promise(r=> setTimeout(r, ms));
 		const run = async () => {
-			try {
-				const firstSlice = filteredData.slice(0, 80).map(x => x.ticker);
-				let missing = firstSlice.filter(t => !optsByTicker[t]);
-				if (!missing.length) return;
-				// Batch in chunks of 20 to respect server safety cap
-				for (let i=0; i<missing.length && !abort; i+=20) {
-					const chunk = missing.slice(i, i+20);
-					const qs = new URLSearchParams({ symbols: chunk.join(',') });
-					const ctrl = new AbortController();
-					const t = setTimeout(() => ctrl.abort(), 12000);
-					const res = await fetch(`/api/options-metrics?${qs.toString()}`, { cache: 'no-store', signal: ctrl.signal });
-					clearTimeout(t);
-					if (!res.ok) continue;
-					const js = await res.json();
-					if (abort) return;
-					const out: Record<string, any> = {};
-					const m = js?.data || {};
-					Object.keys(m).forEach(k => {
-						const v = m[k];
-						// Build combined unusual options indicator if both ATM/OTM present
-						let combo: string | null = null;
-						const atm = v?.unusualAtm; const otm = v?.unusualOtm;
-						if (atm || otm) {
-							combo = `${atm || '—'} / ${otm || '—'}`;
-						}
-						out[k] = { ...v, unusualCombo: combo };
-					});
-					setOptsByTicker(prev => ({ ...prev, ...out }));
-					// gentle pacing to avoid bursts
-					if (i + 20 < missing.length) await sleep(300);
+			const want = filteredData.slice(0, OPTS_ROWS).map(x => x.ticker)
+				.filter(t => isOptionable(t) && !optsByTicker[t] && !optsRequested.current.has(t));
+			let unresolved = false;
+			for (let i = 0; i < want.length && !abort; i += 20) {
+				const chunk = want.slice(i, i + 20);
+				chunk.forEach(t => optsRequested.current.add(t));
+				let got: Record<string, OptMetrics & { pending?: boolean }> = {};
+				try {
+					const res = await fetch(`/api/options-metrics?symbols=${encodeURIComponent(chunk.join(','))}`, { cache: 'no-store', signal: AbortSignal.timeout(28000) });
+					if (res.ok) got = (await res.json())?.data || {};
+				} catch {}
+				const out: Record<string, OptMetrics> = {};
+				for (const t of chunk) {
+					const v = got[t];
+					// Timed-out or failed lookups stay eligible for a later retry.
+					if (!v || v.pending) { optsRequested.current.delete(t); unresolved = true; } else out[t] = v;
 				}
-			} catch {}
+				if (Object.keys(out).length) setOptsByTicker(prev => ({ ...prev, ...out }));
+			}
+			if (unresolved && !abort && optsRetries.current < 3) {
+				optsRetries.current += 1;
+				setTimeout(() => setOptsRetryTick(n => n + 1), 6000);
+			}
 		};
 		run();
 		return () => { abort = true; };
 	// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [filteredData]);
+	}, [filteredData, optsRetryTick]);
 
 	const toggleSort = (key:string) => {
 		if (sortKey === key) setSortDir(d=> d==='asc'?'desc':'asc'); else { setSortKey(key); setSortDir('desc'); }
@@ -499,18 +541,17 @@ export default function DashboardPage() {
 															{k:'trend', l:'Trend'},
 															{k:'demandSupply', l:'D/S'},
 														{k:'dex', l:'DEX'},
-														{k:'optionsSentiment', l:'Opt Sent'},
-														{k:'gammaRisk', l:'GEX'},
-															{k:'putCallRatio', l:'P/C'},
-															{k:'unusualCombo', l:'Unusual'},
-															{k:'unusualOtm', l:'OTM'},
-															{k:'otmSkew', l:'Skew'},
-															{k:'intradayFlow', l:'Intra'},
-															{k:'unusualAtm', l:'ATM'},
+														{k:'optionsSentiment', l:'Opt Flow', t:'Call vs put volume balance of the latest session'},
+														{k:'putCallRatio', l:'P/C Vol', t:'Put / call volume, nearest expirations'},
+														{k:'putCallOI', l:'P/C OI', t:'Put / call open interest, all listed expirations (OCC)'},
+														{k:'gammaRisk', l:'GEX', t:'Net dealer gamma, USD per 1% move'},
+														{k:'otmSkew', l:'Skew', t:'25-delta put IV minus call IV, vol points (~30-day expiry)'},
+														{k:'unusualAtm', l:'Unus. ATM', t:'At-the-money volume vs open interest'},
+														{k:'unusualOtm', l:'Unus. OTM', t:'Out-of-the-money volume vs open interest'},
 															// RS% removed per request
 															{k:'aiScore', l:'AI Score'}
 														].map(col => (
-															<th key={col.k} onClick={()=> toggleSort(col.k)} className="px-2 py-1 text-left font-semibold text-gray-300 cursor-pointer select-none whitespace-nowrap">
+															<th key={col.k} title={(col as { t?: string }).t} onClick={()=> toggleSort(col.k)} className="px-2 py-1 text-left font-semibold text-gray-300 cursor-pointer select-none whitespace-nowrap">
 																<div className="flex items-center gap-1">
 																	<span>{col.l}</span>
 																	{sortKey === col.k && (sortDir === 'asc' ? <ArrowUpIcon className="h-3 w-3"/> : <ArrowDownIcon className="h-3 w-3"/>)}
@@ -520,7 +561,7 @@ export default function DashboardPage() {
 													</tr>
 												</thead>
 												<tbody className="divide-y divide-slate-700">
-																{filteredData.map(item => {
+																{filteredData.map((item, rowIdx) => {
 																	const opt = optsByTicker[item.ticker];
 																	const computeDex = () => {
 																		const perf = parsePerf(item.performance);
@@ -537,20 +578,16 @@ export default function DashboardPage() {
 														<tr onClick={() => {
 															if (selectedRow?.item.ticker === item.ticker) { setSelectedRow(null); return; }
 															setSelectedRow({ item, opt, dex: computeDex() });
-															// Lazy-load options metrics for this ticker if missing or stale
-															if (!opt || opt.gammaExposure == null) {
+															// Lazy-load options analytics for rows outside the auto-loaded slice
+															if (!opt && isOptionable(item.ticker) && !optsRequested.current.has(item.ticker)) {
+																optsRequested.current.add(item.ticker);
 																(async () => {
 																	try {
 																		const res = await fetch(`/api/options-metrics?symbol=${encodeURIComponent(item.ticker)}`, { cache: 'no-store' });
-																		if (!res.ok) return;
-																		const js = await res.json();
-																		const v = js?.data?.[item.ticker];
-																		if (!v) return;
-																		const combo = (v.unusualAtm || v.unusualOtm) ? `${v.unusualAtm || '—'} / ${v.unusualOtm || '—'}` : null;
-																		const enriched = { ...v, unusualCombo: combo };
-																		setOptsByTicker(prev => ({ ...prev, [item.ticker]: enriched }));
-																		setSelectedRow(prev => prev && prev.item.ticker === item.ticker ? { ...prev, opt: enriched } : prev);
-																	} catch {}
+																		const v = res.ok ? (await res.json())?.data?.[item.ticker] : null;
+																		if (!v || v.pending) { optsRequested.current.delete(item.ticker); return; }
+																		setOptsByTicker(prev => ({ ...prev, [item.ticker]: v }));
+																	} catch { optsRequested.current.delete(item.ticker); }
 																})();
 															}
 														}} className="hover:bg-slate-700/40 cursor-pointer">
@@ -591,80 +628,69 @@ export default function DashboardPage() {
 																const cls = dex > 20 ? 'text-emerald-400 font-semibold' : dex < -20 ? 'text-red-400 font-semibold' : 'text-gray-300';
 																return <span className={cls}>{dex > 0 ? '+' : ''}{dex}</span>;
 															})()}</td>
-																			<td className="px-2 py-1 text-gray-300">
-																				<span className="relative group inline-flex items-center gap-1">
-																					{opt?.optionsSentiment || item.optionsSentiment}
-
-																			{opt && opt.dataSource === 'estimated' && <span className="text-[9px] px-1 py-0.5 rounded bg-yellow-600/20 text-yellow-300 border border-yellow-500/20">EST</span>}
-																			{opt && (
-																				<div className="absolute z-20 opacity-0 group-hover:opacity-100 transition-opacity duration-150 -bottom-1 left-1/2 -translate-x-1/2 translate-y-full">
-																					<SmallTooltip lines={[
-																						`Vol P/C: ${opt.putCallRatioVol ?? '—'}`,
-																						`OI P/C: ${opt.putCallRatioOI ?? '—'}`
-																					]} />
-																				</div>
-																			)}
+																{(() => {
+																	const live = opt && opt.dataSource === 'live' ? opt : null;
+																	const pending = !opt && rowIdx < OPTS_ROWS && isOptionable(item.ticker);
+																	const blank = pending
+																		? <span className="inline-block w-7 h-2 rounded bg-slate-700/70 animate-pulse align-middle" />
+																		: <span className="text-gray-600">—</span>;
+																	const tip = (node: React.ReactNode, lines: string[]) => (
+																		<span className="relative group inline-flex items-center">
+																			{node}
+																			<div className="absolute z-20 opacity-0 group-hover:opacity-100 transition-opacity duration-150 -bottom-1 left-1/2 -translate-x-1/2 translate-y-full">
+																				<SmallTooltip lines={lines} />
+																			</div>
 																		</span>
+																	);
+																	const flow = live?.optionsSentiment;
+																	const flowCls = !flow ? '' : /Calls|Call Bias/.test(flow) ? 'text-emerald-400' : /Puts|Put Bias/.test(flow) ? 'text-red-400' : 'text-gray-300';
+																	const gex = live?.gammaExposure;
+																	const skew = live?.skew25;
+																	const skewCls = live?.callSkew === 'Put Skew' ? 'text-red-400' : live?.callSkew === 'Call Skew' ? 'text-emerald-400' : 'text-gray-300';
+																	const levelCls = (l: string) => l === 'High' ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' : l === 'Medium' ? 'bg-sky-500/10 text-sky-300 border-sky-500/25' : 'text-gray-400 border-slate-600/50';
+																	const level = (l: OptMetrics['unusualAtm'] | undefined, ratio: number|null|undefined, what: string) => l
+																		? tip(<span className={`inline-flex px-1 py-0.5 rounded border text-[10px] font-semibold ${levelCls(l)}`}>{l}</span>, [
+																			`${what} volume / open interest: ${ratio != null ? ratio.toFixed(2) : 'n/a'}`,
+																			'High ≥ 1.00 · Medium ≥ 0.40',
+																		])
+																		: blank;
+																	return (
+																		<>
+																			<td className="px-2 py-1 whitespace-nowrap">
+																				{flow ? tip(<span className={`font-semibold ${flowCls}`}>{flow}</span>, [
+																					`Call volume: ${fmtInt(live?.callVolume)}`,
+																					`Put volume: ${fmtInt(live?.putVolume)}`,
+																				]) : blank}
 																			</td>
-																			<td className="px-2 py-1">
-																				<span className="relative group inline-flex items-center gap-1">
-																					{(() => {
-																						const gex = opt?.gammaExposure;
-																						if (gex != null && isFinite(gex)) {
-																							const abs = Math.abs(gex);
-																							const fmt = abs >= 1e9 ? `${(gex / 1e9).toFixed(1)}B` : abs >= 1e6 ? `${(gex / 1e6).toFixed(0)}M` : `${(gex / 1e3).toFixed(0)}K`;
-																							const cls = gex > 0 ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold';
-																							return <span className={cls}>{gex > 0 ? '+' : ''}{fmt}</span>;
-																						}
-																						const label = opt?.gammaLabel || item.gammaRisk;
-																						const cls = label === 'High' || label === 'Extreme' ? 'text-amber-400' : 'text-gray-300';
-																						return <span className={cls}>{label}</span>;
-																					})()}
-																					{opt?.gammaExposure != null && (
-																						<div className="absolute z-20 opacity-0 group-hover:opacity-100 transition-opacity duration-150 -bottom-1 left-1/2 -translate-x-1/2 translate-y-full">
-																							<SmallTooltip lines={[
-																								`GEX: ${opt.gammaExposure > 0 ? '+' : ''}${(opt.gammaExposure / 1e9).toFixed(2)}B`,
-																								`${opt.gammaExposure > 0 ? 'Dealers long gamma (stabilizing)' : 'Dealers short gamma (volatile)'}`
-																							]} />
-																						</div>
-																					)}
-																				</span>
+																			<td className="px-2 py-1 tabular-nums">
+																				{live?.putCallRatioVol ? tip(<span className={`font-semibold ${getPCRClass(live.putCallRatioVol)}`}>{live.putCallRatioVol}</span>, [
+																					`Put ${fmtInt(live.putVolume)} / Call ${fmtInt(live.callVolume)}`,
+																					`Expirations: ${live.expirations.join(', ') || '—'}`,
+																				]) : blank}
 																			</td>
-																			<td className="px-2 py-1">
-																				<span className="relative group inline-flex font-semibold tabular-nums">
-																					{(() => {
-																						if (!opt) return <span className="text-gray-300">{item.putCallRatio && item.putCallRatio !== '—' ? item.putCallRatio : '—'}</span>;
-																						const display = opt.putCallRatioVol || opt.putCallRatioOI || '—';
-																						return <span className={getPCRClass(display)}>{display}</span>;
-																					})()}
-																					{opt && (
-																						<div className="absolute z-20 opacity-0 group-hover:opacity-100 transition-opacity duration-150 -bottom-1 left-1/2 -translate-x-1/2 translate-y-full">
-																							<SmallTooltip lines={[
-																								`Vol P/C: ${opt.putCallRatioVol ?? '—'}`,
-																								`OI P/C: ${opt.putCallRatioOI ?? '—'}`
-																							]} />
-																						</div>
-																					)}
-																				</span>
+																			<td className="px-2 py-1 tabular-nums">
+																				{live?.putCallRatioOI ? tip(<span className={`font-semibold ${getPCRClass(live.putCallRatioOI)}`}>{live.putCallRatioOI}</span>, [
+																					`Put OI ${fmtInt(live.putOI)} / Call OI ${fmtInt(live.callOI)}`,
+																					live.oiSource === 'occ' ? 'All listed expirations · source OCC' : 'Nearest expirations',
+																				]) : blank}
 																			</td>
-																			<td className="px-2 py-1 text-gray-300">
-																				{(() => {
-																					const combo = opt?.unusualCombo;
-																					if (combo) return combo;
-																					const a = opt?.unusualAtm || item.unusualAtm;
-																					const b = opt?.unusualOtm || item.unusualOtm;
-																					return (a || b) ? `${a || '—'} / ${b || '—'}` : '—';
-																				})()}
+																			<td className="px-2 py-1 tabular-nums whitespace-nowrap">
+																				{gex != null ? tip(<span className={`font-semibold ${gex >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{fmtGex(gex)}</span>, [
+																					`Net gamma per 1% move · ${live?.gammaLabel ?? ''}`,
+																					gex >= 0 ? 'Dealers long gamma (stabilizing)' : 'Dealers short gamma (amplifying)',
+																				]) : blank}
 																			</td>
-																			<td className="px-2 py-1 text-gray-300">{opt?.unusualOtm || item.unusualOtm}</td>
-																			<td className="px-2 py-1 text-gray-300">{opt?.callSkew || item.otmSkew}</td>
-																			<td className="px-2 py-1 text-gray-300">{(() => {
-																				if (opt && typeof opt.gammaExposure === 'number' && isFinite(opt.gammaExposure)) {
-																					return opt.gammaExposure > 0 ? 'Gamma Bull' : 'Gamma Bear';
-																				}
-																				return item.intradayFlow;
-																			})()}</td>
-																			<td className="px-2 py-1 text-gray-300">{opt?.unusualAtm || item.unusualAtm}</td>
+																			<td className="px-2 py-1 tabular-nums whitespace-nowrap">
+																				{skew != null ? tip(<span className={`font-semibold ${skewCls}`}>{skew > 0 ? '+' : ''}{skew.toFixed(1)}</span>, [
+																					`${live?.callSkew ?? ''}: 25Δ put IV − call IV`,
+																					`ATM IV: ${live?.atmIv != null ? (live.atmIv * 100).toFixed(1) + '%' : 'n/a'}`,
+																				]) : blank}
+																			</td>
+																			<td className="px-2 py-1">{level(live?.unusualAtm, live?.unusualAtmRatio, 'ATM')}</td>
+																			<td className="px-2 py-1">{level(live?.unusualOtm, live?.unusualOtmRatio, 'OTM')}</td>
+																		</>
+																	);
+																})()}
 															{/* RS% column removed */}
 															<td className="px-2 py-1 text-center"><AIScoreBadge item={item} /></td>
 														</tr>
@@ -685,13 +711,10 @@ export default function DashboardPage() {
 															];
 															const maxAbs = Math.max(...components.map(c => Math.abs(c.value)), 1);
 															const gex = sOpt?.gammaExposure;
-															const gexAbs = gex != null && isFinite(gex) ? Math.abs(gex) : 0;
-															const gexFmt = gex != null && isFinite(gex)
-																? (gexAbs >= 1e9 ? `${(gex / 1e9).toFixed(2)}B` : gexAbs >= 1e6 ? `${(gex / 1e6).toFixed(1)}M` : `${(gex / 1e3).toFixed(0)}K`)
-																: null;
+															const gexFmt = gex != null && isFinite(gex) ? fmtGex(gex) : null;
 															return (
 																<tr>
-																	<td colSpan={16} className="p-0 bg-[#0a0e16] border-y border-blue-500/20">
+																	<td colSpan={15} className="p-0 bg-[#0a0e16] border-y border-blue-500/20">
 																		{/* sticky-left pins the panel to the visible viewport while the table scrolls sideways */}
 																		<div className="sticky left-0 w-full max-w-[calc(100vw-24px)] sm:max-w-[calc(100vw-260px)] xl:max-w-[960px] p-3 sm:p-4" onClick={e => e.stopPropagation()}>
 																			<div className="flex items-start justify-between mb-3">
@@ -715,17 +738,23 @@ export default function DashboardPage() {
 																					<div className="text-[10px] text-gray-400 uppercase tracking-wider mb-1">GEX (Gamma Exposure)</div>
 																					{gexFmt ? (
 																						<>
-																							<div className={`text-2xl font-bold tabular-nums ${gex! > 0 ? 'text-emerald-400' : 'text-red-400'}`}>{gex! > 0 ? '+' : '−'}{gexFmt}</div>
-																							<div className="text-[10px] text-gray-500 mt-1">{gex! > 0 ? 'Dealers long gamma → stabilizing' : 'Dealers short gamma → volatile'}</div>
+																							<div className={`text-2xl font-bold tabular-nums ${gex! > 0 ? 'text-emerald-400' : 'text-red-400'}`}>{gexFmt}</div>
+																							<div className="text-[10px] text-gray-500 mt-1">per 1% move · {gex! > 0 ? 'dealers long gamma → stabilizing' : 'dealers short gamma → volatile'}</div>
 																						</>
 																					) : (
-																						<>
-																							<div className="text-xl font-bold text-gray-400 flex items-center gap-2">
-																								<span>{sOpt?.gammaLabel || item.gammaRisk || '—'}</span>
-																								<span className="inline-block w-3 h-3 border-2 border-blue-400/60 border-t-transparent rounded-full animate-spin" />
-																							</div>
-																							<div className="text-[10px] text-gray-500 mt-1">Loading live exposure…</div>
-																						</>
+																						sOpt || !isOptionable(item.ticker) ? (
+																							<>
+																								<div className="text-xl font-bold text-gray-500">n/a</div>
+																								<div className="text-[10px] text-gray-500 mt-1">No listed options data for this ticker</div>
+																							</>
+																						) : (
+																							<>
+																								<div className="text-xl font-bold text-gray-400 flex items-center gap-2">
+																									<span className="inline-block w-3 h-3 border-2 border-blue-400/60 border-t-transparent rounded-full animate-spin" />
+																								</div>
+																								<div className="text-[10px] text-gray-500 mt-1">Loading live exposure…</div>
+																							</>
+																						)
 																					)}
 																				</div>
 																			</div>
@@ -750,11 +779,12 @@ export default function DashboardPage() {
 																					})}
 																				</div>
 																			</div>
-																			{sOpt && (
-																				<div className="grid grid-cols-3 gap-2 text-[10px] mb-3">
-																					<div className="bg-slate-800/40 rounded p-2"><div className="text-gray-500">Vol P/C</div><div className="text-white font-semibold">{sOpt.putCallRatioVol ?? '—'}</div></div>
-																					<div className="bg-slate-800/40 rounded p-2"><div className="text-gray-500">OI P/C</div><div className="text-white font-semibold">{sOpt.putCallRatioOI ?? '—'}</div></div>
-																					<div className="bg-slate-800/40 rounded p-2"><div className="text-gray-500">Source</div><div className="text-white font-semibold uppercase">{sOpt.dataSource || '—'}</div></div>
+																			{sOpt?.dataSource === 'live' && (
+																				<div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] mb-3">
+																					<div className="bg-slate-800/40 rounded p-2"><div className="text-gray-500">P/C volume</div><div className="text-white font-semibold tabular-nums">{sOpt.putCallRatioVol ?? '—'}</div><div className="text-gray-500 tabular-nums">P {fmtInt(sOpt.putVolume)} · C {fmtInt(sOpt.callVolume)}</div></div>
+																					<div className="bg-slate-800/40 rounded p-2"><div className="text-gray-500">P/C open interest</div><div className="text-white font-semibold tabular-nums">{sOpt.putCallRatioOI ?? '—'}</div><div className="text-gray-500 tabular-nums">P {fmtInt(sOpt.putOI)} · C {fmtInt(sOpt.callOI)}</div></div>
+																					<div className="bg-slate-800/40 rounded p-2"><div className="text-gray-500">ATM IV · 25Δ skew</div><div className="text-white font-semibold tabular-nums">{sOpt.atmIv != null ? `${(sOpt.atmIv * 100).toFixed(1)}%` : '—'} · {sOpt.skew25 != null ? `${sOpt.skew25 > 0 ? '+' : ''}${sOpt.skew25.toFixed(1)}` : '—'}</div><div className="text-gray-500">{sOpt.callSkew ?? '—'}</div></div>
+																					<div className="bg-slate-800/40 rounded p-2"><div className="text-gray-500">Source</div><div className="text-white font-semibold">{sOpt.oiSource === 'occ' ? 'OCC + Yahoo' : 'Yahoo'}</div><div className="text-gray-500">{sOpt.asOf ? `Last trade ${new Date(sOpt.asOf).toLocaleString()}` : '—'}</div></div>
 																				</div>
 																			)}
 																			<div className="mt-2 pt-3 border-t border-slate-700/60">
@@ -775,7 +805,7 @@ export default function DashboardPage() {
 																	);
 																})}
 													{!filteredData.length && (
-														<tr><td colSpan={16} className="px-4 py-6 text-center text-gray-500">No results match current filters.</td></tr>
+														<tr><td colSpan={15} className="px-4 py-6 text-center text-gray-500">No results match current filters.</td></tr>
 													)}
 												</tbody>
 											</table>
@@ -827,35 +857,32 @@ export default function DashboardPage() {
 							<div className="px-4 py-3 space-y-3 text-[11px] text-gray-300">
 								<div>
 									<span className="text-blue-400 font-bold">GEX</span> — <span className="text-white font-semibold">Gamma Exposure</span><br/>
-									Net gamma dealers hold. <span className="text-emerald-400">+GEX</span> = dealers are long gamma → they sell into rallies &amp; buy dips → <span className="text-emerald-400">stabilizing, low-vol</span>. <span className="text-red-400">−GEX</span> = dealers short gamma → they chase moves → <span className="text-red-400">volatile, big swings</span>.
+									Net dealer gamma in USD per 1% move, from official open interest across all listed expirations (calls +, puts −). <span className="text-emerald-400">+GEX</span> = dealers long gamma → they sell rallies &amp; buy dips → <span className="text-emerald-400">stabilizing</span>. <span className="text-red-400">−GEX</span> = dealers short gamma → they chase moves → <span className="text-red-400">larger swings</span>.
 								</div>
 								<div>
 									<span className="text-blue-400 font-bold">DEX</span> — <span className="text-white font-semibold">Directional Exposure Index</span><br/>
 									Composite score (−100 to +100) combining trend, demand/supply, volume, and performance. <span className="text-emerald-400">&gt;+20</span> = strong bullish pressure. <span className="text-red-400">&lt;−20</span> = strong bearish pressure. Near 0 = neutral.
 								</div>
 								<div>
-									<span className="text-blue-400 font-bold">P/C</span> — <span className="text-white font-semibold">Put/Call Ratio</span><br/>
-									Ratio of put volume to call volume. <span className="text-emerald-400">&lt;0.7</span> = bullish (more calls). <span className="text-red-400">&gt;1.0</span> = bearish (more puts). Between = neutral.
+									<span className="text-blue-400 font-bold">P/C Vol · P/C OI</span> — <span className="text-white font-semibold">Put/Call Ratios</span><br/>
+									P/C Vol = put ÷ call volume of the latest session on the nearest expirations. P/C OI = put ÷ call open interest on every listed expiration (OCC). <span className="text-emerald-400">&lt;0.8</span> = call-heavy. <span className="text-red-400">&gt;1.3</span> = put-heavy.
 								</div>
 								<div>
-									<span className="text-blue-400 font-bold">Opt Sent</span> — <span className="text-white font-semibold">Options Sentiment</span><br/>
-									Classified from P/C ratio + GEX: FOMO Buying, Stealth Bull, Hedging, Panic Selling, etc.
+									<span className="text-blue-400 font-bold">Opt Flow</span> — <span className="text-white font-semibold">Options Flow</span><br/>
+									Volume balance from P/C Vol: Heavy Calls (≤0.5), Call Bias (≤0.8), Balanced, Put Bias (≥1.2), Heavy Puts (≥1.6).
 								</div>
 								<div>
-									<span className="text-blue-400 font-bold">Skew</span> — <span className="text-white font-semibold">OTM Skew</span><br/>
-									Call Skew = OTM calls costlier (bullish bets). Put Skew = OTM puts costlier (downside hedging).
-								</div>
-								<div>
-									<span className="text-blue-400 font-bold">Intra</span> — <span className="text-white font-semibold">Intraday Flow</span><br/>
-									Gamma Bull = positive GEX (dealers stabilize). Gamma Bear = negative GEX (dealers amplify moves).
+									<span className="text-blue-400 font-bold">Skew</span> — <span className="text-white font-semibold">25-Delta Skew</span><br/>
+									25Δ put IV minus 25Δ call IV in volatility points on the ~30-day expiration. Above +3 = Put Skew (downside hedging is expensive). Below −1 = Call Skew (upside calls are bid).
 								</div>
 								<div>
 									<span className="text-blue-400 font-bold">D/S</span> — <span className="text-white font-semibold">Demand / Supply</span><br/>
 									Order flow imbalance. High Demand = buyers dominate. High Supply = sellers dominate.
 								</div>
 								<div>
-									<span className="text-blue-400 font-bold">Unusual</span> — <span className="text-white font-semibold">Unusual Activity</span><br/>
-									ATM / OTM unusual volume levels (Low/Medium/High). High = potential institutional positioning.
+									<span className="text-blue-400 font-bold">Unus. ATM · Unus. OTM</span> — <span className="text-white font-semibold">Unusual Activity</span><br/>
+									Session volume ÷ open interest for at-the-money (±2%) and out-of-the-money (beyond 5%) strikes. High = volume at or above open interest (new positioning). Medium ≥ 0.4.
+									<br/><span className="text-gray-500">All options figures are computed from real chain data; “—” means the ticker has no listed options. They load for the first 160 rows of the view — click any other row to load it.</span>
 								</div>
 								<div>
 									<span className="text-blue-400 font-bold">AI Score</span> — <span className="text-white font-semibold">Composite AI Score</span><br/>

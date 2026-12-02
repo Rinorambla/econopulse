@@ -27,7 +27,8 @@ export async function GET(req: NextRequest) {
     }
     return NextResponse.json(
       { ok: true, country: iso2, ...data },
-      { headers: { ...rateLimitHeaders(rl), 'Cache-Control': 'public, max-age=0, s-maxage=300, stale-while-revalidate=1800' } }
+      // A sheet that is still catching up must not be pinned at the edge.
+      { headers: { ...rateLimitHeaders(rl), 'Cache-Control': data.pending ? 'no-store' : 'public, max-age=0, s-maxage=300, stale-while-revalidate=1800' } }
     );
   } catch {
     return NextResponse.json({ ok: false, error: 'internal_error' }, { status: 500, headers: rateLimitHeaders(rl) });

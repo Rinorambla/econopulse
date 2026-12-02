@@ -96,7 +96,7 @@ function parseEvents(html: string): TradaysEvent[] {
       if (typeof raw.EventName !== 'string' || typeof raw.ReleaseDate !== 'number') continue;
       out.push({
         id: Number(raw.Id),
-        name: raw.EventName,
+        name: fixText(raw.EventName),
         importance: mapImportance(String(raw.Importance || '')),
         currency: String(raw.CurrencyCode || ''),
         actual: cleanVal(raw.ActualValue),
@@ -259,6 +259,8 @@ export interface MatrixCell {
 export interface MatrixRow extends CountryEventMeta {
   /** Month key "YYYY-MM" (reference period) → released figure */
   values: Record<string, MatrixCell>;
+  /** Epoch ms of the last successful read of this row's history page. */
+  checkedAt?: number;
 }
 
 export interface CountryMatrix {
@@ -268,6 +270,8 @@ export interface CountryMatrix {
   updatedAt: string;
   /** True when served from the last good build because the provider is unreachable. */
   stale?: boolean;
+  /** Rows still waiting for a history refresh (the sheet is being caught up). */
+  pending?: number;
 }
 
 // Weekly/noise series that would flood a monthly sheet (auctions, oil stocks,
@@ -435,7 +439,7 @@ function normalizeRow(row: MatrixRow): MatrixRow {
     const c: MatrixCell = { ...cell, a, v: a === cell.a ? cell.v : num(a), f: fixText(cell.f), p: fixText(cell.p) };
     values[refMonthKey(c.period, k)] = c;
   }
-  return { ...row, values };
+  return { ...row, name: fixText(row.name), values };
 }
 
 function readSnapshot(iso2: string): CountryMatrix | null {
@@ -443,16 +447,20 @@ function readSnapshot(iso2: string): CountryMatrix | null {
     const f = snapFile(iso2);
     if (fs.existsSync(f)) {
       const j = JSON.parse(fs.readFileSync(f, 'utf8')) as CountryMatrix;
-      if (Array.isArray(j?.rows) && Array.isArray(j?.months)) return { ...j, rows: j.rows.map(normalizeRow) };
+      if (Array.isArray(j?.rows) && Array.isArray(j?.months)) return { ...j, pending: undefined, rows: j.rows.map(normalizeRow) };
     }
   } catch { /* fall through to seed */ }
   const c = SEED.countries?.[iso2];
-  return c ? { months: c.months, rows: c.rows.map(normalizeRow), updatedAt: SEED.builtAt } : null;
+  // Seed rows were all read when the seed was built.
+  const seededAt = Date.parse(SEED.builtAt) || 0;
+  return c
+    ? { months: c.months, rows: c.rows.map((r) => ({ ...normalizeRow(r), checkedAt: r.checkedAt ?? seededAt })), updatedAt: SEED.builtAt }
+    : null;
 }
 function writeSnapshot(iso2: string, m: CountryMatrix): void {
   try {
     if (!fs.existsSync(SNAP_DIR)) fs.mkdirSync(SNAP_DIR, { recursive: true });
-    const { stale: _s, ...rest } = m;
+    const { stale: _s, pending: _p, ...rest } = m;
     fs.writeFileSync(snapFile(iso2), JSON.stringify(rest), 'utf8');
   } catch { /* read-only FS (serverless) — memory cache still applies */ }
 }
@@ -507,8 +515,8 @@ export async function buildCountryMatrixFull(iso2: string, concurrency = 3, paus
     while (next < events.length) {
       const idx = next++;
       const ev = events[idx];
-      const values = (await rowValues(ev.path, monthSet)) || {};
-      rows[idx] = { ...ev, values };
+      const read = await rowValues(ev.path, monthSet);
+      rows[idx] = { ...ev, values: read || {}, checkedAt: read ? Date.now() : undefined };
       if (pauseMs) await new Promise((r) => setTimeout(r, pauseMs));
     }
   };
@@ -518,9 +526,42 @@ export async function buildCountryMatrixFull(iso2: string, concurrency = 3, paus
 }
 
 const MATRIX_TTL_MS = 5 * 60 * 1000;
+// While rows are still being caught up the sheet may be rebuilt sooner.
+const MATRIX_PENDING_TTL_MS = 3 * 1000;
 const FIRST_BUILD_ROWS = 56;
 const TOPUP_ROWS = 10;
+// History pages re-read per refresh for rows that are behind (see rowDue).
+const CATCHUP_ROWS = 18;
+const CATCHUP_BUDGET_MS = 14_000;
+const DAY_MS = 86_400_000;
 const matrixCache = new Map<string, { at: number; data: CountryMatrix }>();
+const matrixInflight = new Map<string, Promise<CountryMatrix | null>>();
+
+/** Newest reference month a row should already carry, given how long after
+ *  the period its figure is normally published. */
+function expectedLatestKey(frequency: string, nowKey: string): string {
+  if (/^(weekly|daily)/i.test(frequency)) return addMonths(nowKey, -1);
+  if (/^quarter/i.test(frequency)) {
+    // Latest quarter-end that is at least two months old.
+    const [y, m] = addMonths(nowKey, -2).split('-').map(Number);
+    const q = Math.floor(m / 3) * 3;
+    return q === 0 ? `${y - 1}-12` : `${y}-${String(q).padStart(2, '0')}`;
+  }
+  if (/^(annual|year)/i.test(frequency)) return addMonths(nowKey, -18);
+  return addMonths(nowKey, -2);
+}
+
+/** 2 = a print that should be out is missing; 1 = routine re-check for
+ *  revisions; 0 = fresh. The live calendar only covers the current week, so
+ *  without this every release that fell outside it would never reach the sheet. */
+function rowDue(row: MatrixRow, nowKey: string, now: number): 0 | 1 | 2 {
+  const age = now - (row.checkedAt ?? 0);
+  const latest = Object.keys(row.values).sort().at(-1) || '';
+  // The provider leaves some releases unpublished: retry those twice a day at most.
+  if (latest < expectedLatestKey(row.frequency, nowKey)) return age > DAY_MS / 2 ? 2 : 0;
+  const maxAge = /^(weekly|daily)/i.test(row.frequency) ? 5 * DAY_MS : /^quarter/i.test(row.frequency) ? 45 * DAY_MS : 30 * DAY_MS;
+  return age > maxAge ? 1 : 0;
+}
 
 /**
  * Spreadsheet-style history for one country: rows = indicators, columns = the
@@ -529,11 +570,21 @@ const matrixCache = new Map<string, { at: number; data: CountryMatrix }>();
  */
 export async function getCountryHistoryMatrix(iso2: string): Promise<CountryMatrix | null> {
   const hit = matrixCache.get(iso2);
-  if (hit && Date.now() - hit.at < MATRIX_TTL_MS) return hit.data;
+  if (hit && Date.now() - hit.at < (hit.data.pending ? MATRIX_PENDING_TTL_MS : MATRIX_TTL_MS)) return hit.data;
+  // Concurrent requests share one refresh instead of each hitting the provider.
+  const running = matrixInflight.get(iso2);
+  if (running) return running;
+  const job = refreshCountryMatrix(iso2, hit?.data).finally(() => matrixInflight.delete(iso2));
+  matrixInflight.set(iso2, job);
+  return job;
+}
+
+async function refreshCountryMatrix(iso2: string, cached: CountryMatrix | undefined): Promise<CountryMatrix | null> {
+  const started = Date.now();
 
   const months = monthAxis();
   const monthSet = new Set(months);
-  const base = hit?.data || readSnapshot(iso2);
+  const base = cached || readSnapshot(iso2);
 
   // No seed for this country → bounded first build (top-priority rows only,
   // gentle pace); the remaining rows are topped up on later refreshes.
@@ -554,6 +605,7 @@ export async function getCountryHistoryMatrix(iso2: string): Promise<CountryMatr
 
   let touched = 0;
   let providerOk = true;
+  let pending = 0;
   try {
     const slug = ISO2_TO_SLUG[iso2];
     const live = (await getTradaysCalendar()).filter((e) => e.url.startsWith(`${slug}/`));
@@ -589,10 +641,38 @@ export async function getCountryHistoryMatrix(iso2: string): Promise<CountryMatr
         // History is authoritative: drop inferred live cells it doesn't confirm.
         const kept = Object.fromEntries(Object.entries(row.values).filter(([k, c]) => !c.live || values[k]));
         row.values = { ...kept, ...values };
+        row.checkedAt = Date.now();
         touched++;
       }
     };
     await Promise.all(Array.from({ length: Math.min(3, refresh.length) }, worker));
+
+    // 2b) Catch up rows that are behind: releases published outside the live
+    //     window (or since the seed was built). Missing prints first, a
+    //     bounded batch per refresh; `pending` tells the client to ask again.
+    const nowKey = months[months.length - 1];
+    const due = rows
+      .map((row) => ({ row, level: rowDue(row, nowKey, started) }))
+      .filter((d) => d.level > 0)
+      .sort((a, b) => b.level - a.level)
+      .map((d) => d.row);
+    let d = 0;
+    let done = 0;
+    const catchUp = async () => {
+      while (d < due.length && d < CATCHUP_ROWS && Date.now() - started < CATCHUP_BUDGET_MS) {
+        const row = due[d++];
+        const values = await rowValues(row.path, monthSet);
+        if (values === null) { providerOk = false; continue; }
+        const kept = Object.fromEntries(Object.entries(row.values).filter(([k, c]) => !c.live || values[k]));
+        row.values = { ...kept, ...values };
+        row.checkedAt = Date.now();
+        touched++;
+        done++;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, due.length) }, catchUp));
+    // Only keep asking while the provider is answering.
+    pending = done > 0 ? due.length - done : 0;
     let k = 0;
     const topup = async () => {
       while (k < missing.length) {
@@ -600,7 +680,7 @@ export async function getCountryHistoryMatrix(iso2: string): Promise<CountryMatr
         const values = await rowValues(ev.path, monthSet);
         if (values === null) { providerOk = false; continue; }
         if (!Object.keys(values).length) continue;
-        const row: MatrixRow = { ...ev, values };
+        const row: MatrixRow = { ...ev, values, checkedAt: Date.now() };
         rows.push(row);
         byPath.set(ev.path, row);
         touched++;
@@ -622,6 +702,7 @@ export async function getCountryHistoryMatrix(iso2: string): Promise<CountryMatr
     rows,
     updatedAt: touched ? new Date().toISOString() : base.updatedAt,
     stale: !providerOk && !touched ? true : undefined,
+    pending: pending > 0 ? pending : undefined,
   };
   if (matrixCache.size > 60) matrixCache.clear();
   matrixCache.set(iso2, { at: Date.now(), data });

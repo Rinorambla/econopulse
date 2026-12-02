@@ -145,7 +145,8 @@ const BOND_SERIES: { id: string; short: string; name: string; flag: string }[] =
   { id: 'AU10Y', short: 'AU 10Y', name: 'Australia', flag: '🇦🇺' },
 ];
 
-interface BondQuote { yield: number; deltaBp: number | null }
+type BondHorizons = { w1: number | null; m1: number | null; m3: number | null; ytd: number | null; y1: number | null };
+interface BondQuote { yield: number; deltaBp: number | null; horizons?: BondHorizons }
 
 // Volatility gauges fall when markets calm down, so their colours are flipped;
 // they also move several times more than an index, hence the wider range.
@@ -213,11 +214,11 @@ export default function IndicesPanel() {
         const r = await fetch('/api/world-bonds', { cache: 'no-store', signal: AbortSignal.timeout(20000) });
         if (!r.ok) return;
         const j = await r.json();
-        const list: Array<{ id: string; yield: number; deltaBp: number | null }> = Array.isArray(j?.quotes) ? j.quotes : [];
+        const list: Array<BondQuote & { id: string }> = Array.isArray(j?.quotes) ? j.quotes : [];
         if (!alive || !list.length) return;
         setBonds(prev => {
           const map = { ...prev };
-          for (const q of list) map[q.id] = { yield: q.yield, deltaBp: q.deltaBp };
+          for (const q of list) map[q.id] = { yield: q.yield, deltaBp: q.deltaBp, horizons: q.horizons };
           return map;
         });
       } catch { /* keep previous values */ }
@@ -255,7 +256,6 @@ export default function IndicesPanel() {
       label: 'Govt Bonds · Yields',
       icon: '🏛️',
       unit: 'bp',
-      dailyOnly: true,
       rows: BOND_SERIES.map(b => {
         const r = bonds[b.id];
         return {
@@ -264,7 +264,15 @@ export default function IndicesPanel() {
           name: `${b.name} ${b.short}`,
           flag: b.flag,
           priceText: r ? `${r.yield.toFixed(2)}%` : '—',
-          perf: { '1D': r?.deltaBp ?? null },
+          // Yield change in basis points over each horizon.
+          perf: {
+            '1D': r?.deltaBp ?? null,
+            '1W': r?.horizons?.w1 ?? null,
+            '1M': r?.horizons?.m1 ?? null,
+            '3M': r?.horizons?.m3 ?? null,
+            'YTD': r?.horizons?.ytd ?? null,
+            '1Y': r?.horizons?.y1 ?? null,
+          },
           invert: true, // a rising yield means falling bond prices
         };
       }),

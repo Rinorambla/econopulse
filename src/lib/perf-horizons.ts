@@ -12,20 +12,34 @@ export interface PerfHorizons {
   y1: number | null;
 }
 
+/** The close each horizon is measured from (null when the series is too short). */
+export interface HorizonRefs {
+  last: number;
+  asOf: number;
+  d1: number | null;
+  w1: number | null;
+  m1: number | null;
+  m3: number | null;
+  ytd: number | null;
+  y1: number | null;
+}
+
 const DAY = 86_400;
 
-export function computeHorizons(timestamps: number[], closes: Array<number | null>): PerfHorizons | null {
+/**
+ * Reference closes for every horizon. `allowNonPositive` keeps zero and
+ * negative values, which are valid for yields but not for prices.
+ */
+export function horizonReferences(timestamps: number[], closes: Array<number | null>, allowNonPositive = false): HorizonRefs | null {
   const ts: number[] = [];
   const cl: number[] = [];
   for (let i = 0; i < timestamps.length; i++) {
     const c = closes[i];
-    if (typeof c === 'number' && isFinite(c) && c > 0 && isFinite(timestamps[i])) { ts.push(timestamps[i]); cl.push(c); }
+    if (typeof c === 'number' && isFinite(c) && (allowNonPositive || c > 0) && isFinite(timestamps[i])) { ts.push(timestamps[i]); cl.push(c); }
   }
   const n = cl.length;
   if (n < 2) return null;
-  const last = cl[n - 1];
   const lastTs = ts[n - 1];
-  const pct = (ref: number | null) => (ref != null && ref > 0 ? +(((last - ref) / ref) * 100).toFixed(2) : null);
   // Latest close at or before the cutoff. `slackDays` lets the very first bar
   // stand in when the cutoff lands just before the start of the series.
   const refAt = (cutoff: number, slackDays = 0): number | null => {
@@ -42,14 +56,22 @@ export function computeHorizons(timestamps: number[], closes: Array<number | nul
   };
   const yearStart = Date.UTC(d.getUTCFullYear(), 0, 1) / 1000;
   return {
-    last,
+    last: cl[n - 1],
     asOf: lastTs,
-    d1: pct(cl[n - 2]),
-    w1: pct(refAt(lastTs - 7 * DAY)),
-    m1: pct(refAt(monthsAgo(1))),
-    m3: pct(refAt(monthsAgo(3))),
+    d1: cl[n - 2],
+    w1: refAt(lastTs - 7 * DAY),
+    m1: refAt(monthsAgo(1)),
+    m3: refAt(monthsAgo(3)),
     // Year-to-date is measured from the final close of the previous year.
-    ytd: pct(refAt(yearStart - 1)),
-    y1: pct(refAt(monthsAgo(12), 6)),
+    ytd: refAt(yearStart - 1),
+    y1: refAt(monthsAgo(12), 6),
   };
+}
+
+/** Percentage change over each horizon, for prices. */
+export function computeHorizons(timestamps: number[], closes: Array<number | null>): PerfHorizons | null {
+  const r = horizonReferences(timestamps, closes);
+  if (!r) return null;
+  const pct = (ref: number | null) => (ref != null && ref > 0 ? +(((r.last - ref) / ref) * 100).toFixed(2) : null);
+  return { last: r.last, asOf: r.asOf, d1: pct(r.d1), w1: pct(r.w1), m1: pct(r.m1), m3: pct(r.m3), ytd: pct(r.ytd), y1: pct(r.y1) };
 }

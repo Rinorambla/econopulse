@@ -4,6 +4,7 @@ export const maxDuration = 30;
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getClientIp, rateLimit, rateLimitHeaders } from '@/lib/rate-limit';
+import { horizonReferences } from '@/lib/perf-horizons';
 
 // World government bond yields (10Y benchmarks + US curve points), intraday.
 // Primary: one batched public quote call. Fallbacks: the issuing central
@@ -16,6 +17,16 @@ export interface BondQuote {
   deltaBp: number | null;
   asOf: string; // ISO
   source: string;
+  /** Yield change over longer horizons, in basis points (null when no history). */
+  horizons?: BondHorizons;
+}
+
+export interface BondHorizons {
+  w1: number | null;
+  m1: number | null;
+  m3: number | null;
+  ytd: number | null;
+  y1: number | null;
 }
 
 const PRIMARY: Array<{ id: string; sym: string }> = [
@@ -126,6 +137,42 @@ const OFFICIAL: Record<string, () => Promise<BondQuote | null>> = {
   },
 };
 
+// ── Daily yield history (same market feed): the closes each horizon starts from ──
+type HistoryRefs = NonNullable<ReturnType<typeof horizonReferences>>;
+const historyMemo = new Map<string, { at: number; refs: HistoryRefs | null }>();
+const HISTORY_MS = 30 * 60 * 1000;
+const stamp = (d: Date) => `${d.toISOString().slice(0, 10).replace(/-/g, '')}000000`;
+
+async function yieldHistory(id: string, sym: string): Promise<HistoryRefs | null> {
+  const hit = historyMemo.get(id);
+  if (hit && Date.now() - hit.at < (hit.refs ? HISTORY_MS : 5 * 60 * 1000)) return hit.refs;
+  let refs: HistoryRefs | null = null;
+  try {
+    const now = new Date();
+    const from = new Date(now.getTime() - 380 * 86400000);
+    const url = `https://ts-api.cnbc.com/harmony/app/bars/${encodeURIComponent(sym)}/1D/${stamp(from)}/${stamp(now)}/adjusted/EST5EDT.json`;
+    const res = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'application/json' }, cache: 'no-store', signal: AbortSignal.timeout(8000) });
+    if (res.ok) {
+      const bars: Array<{ close?: string; tradeTimeinMills?: number }> = (await res.json())?.barData?.priceBars || [];
+      // Yields can sit at or below zero, so non-positive closes are kept.
+      refs = horizonReferences(bars.map((b) => Number(b.tradeTimeinMills) / 1000), bars.map((b) => n(b.close)), true);
+    }
+  } catch { /* horizons stay empty for this bond */ }
+  historyMemo.set(id, { at: Date.now(), refs });
+  return refs;
+}
+
+/** Change from each reference close to the live yield, in basis points. */
+async function withHorizons(q: BondQuote): Promise<BondQuote> {
+  const sym = PRIMARY.find((p) => p.id === q.id)?.sym;
+  const refs = sym ? await yieldHistory(q.id, sym) : null;
+  if (!refs) return q;
+  // Before today's first tick the live yield equals the last close, whose own
+  // reference is the bar before it; afterwards the last close is the reference.
+  const bp = (ref: number | null) => (ref != null ? +((q.yield - ref) * 100).toFixed(1) : null);
+  return { ...q, horizons: { w1: bp(refs.w1), m1: bp(refs.m1), m3: bp(refs.m3), ytd: bp(refs.ytd), y1: bp(refs.y1) } };
+}
+
 let memo: { at: number; data: BondQuote[] } | null = null;
 const MEMO_MS = 60 * 1000;
 
@@ -143,7 +190,9 @@ export async function GET(req: NextRequest) {
     const results = await Promise.all(missing.map((id) => OFFICIAL[id]().catch(() => null)));
     for (const q of results) if (q) quotes.set(q.id, q);
   }
-  const data = PRIMARY.map((p) => quotes.get(p.id)).filter((q): q is BondQuote => !!q);
+  const data = await Promise.all(
+    PRIMARY.map((p) => quotes.get(p.id)).filter((q): q is BondQuote => !!q).map(withHorizons),
+  );
   if (data.length && !officialOnly) memo = { at: Date.now(), data };
   return NextResponse.json(
     { ok: data.length > 0, quotes: data, updatedAt: new Date().toISOString() },

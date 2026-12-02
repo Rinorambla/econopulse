@@ -33,8 +33,6 @@ export interface HeatGroup {
   /** Colour range relative to equities: 0.3 = saturates on smaller moves (FX), 2.5 = on larger ones (crypto). */
   scale?: number;
   unit?: '%' | 'bp';
-  /** The group only has a daily change (bond yields): it ignores the horizon selector. */
-  dailyOnly?: boolean;
 }
 
 export interface PerfHorizonsLite {
@@ -89,11 +87,13 @@ export function usePerfMatrix(symbols: string[]): Record<string, PerfHorizonsLit
 
 // Move (in %) at which an equity tile reaches full colour, per horizon.
 const SATURATION: Record<HeatTF, number> = { '1D': 2, '1W': 4, '1M': 8, '3M': 14, 'YTD': 25, '1Y': 30 };
-const BP_SATURATION = 10;
+// Same idea for yield changes, in basis points.
+const BP_SATURATION: Record<HeatTF, number> = { '1D': 10, '1W': 20, '1M': 35, '3M': 60, 'YTD': 100, '1Y': 120 };
+
+const baseSaturation = (group: HeatGroup, tf: HeatTF): number => (group.unit === 'bp' ? BP_SATURATION[tf] : SATURATION[tf]);
 
 function saturation(group: HeatGroup, row: HeatRow, tf: HeatTF): number {
-  const base = group.unit === 'bp' ? BP_SATURATION : SATURATION[tf];
-  return base * (row.scale ?? group.scale ?? 1);
+  return baseSaturation(group, tf) * (row.scale ?? group.scale ?? 1);
 }
 
 function heatColor(v: number | null | undefined, sat: number, invert = false): string {
@@ -107,8 +107,12 @@ function heatColor(v: number | null | undefined, sat: number, invert = false): s
 
 function fmtChange(v: number | null | undefined, unit: '%' | 'bp' = '%'): string {
   if (v == null || !isFinite(v)) return '—';
+  if (unit === 'bp') {
+    // Round first so a move below half a basis point reads "0 bp", not "-0 bp".
+    const bp = Math.round(v);
+    return `${bp > 0 ? '+' : ''}${bp === 0 ? 0 : bp} bp`;
+  }
   const sign = v > 0 ? '+' : '';
-  if (unit === 'bp') return `${sign}${v.toFixed(0)} bp`;
   return `${sign}${Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2)}%`;
 }
 
@@ -120,8 +124,7 @@ const textTone = (v: number | null | undefined, invert?: boolean): string => {
 interface Focus { group: HeatGroup; row: HeatRow }
 
 function Tile({ group, row, tf, onFocus }: { group: HeatGroup; row: HeatRow; tf: HeatTF; onFocus: (f: Focus) => void }) {
-  const activeTf: HeatTF = group.dailyOnly ? '1D' : tf;
-  const v = row.perf[activeTf];
+  const v = row.perf[tf];
   return (
     <button
       type="button"
@@ -130,7 +133,7 @@ function Tile({ group, row, tf, onFocus }: { group: HeatGroup; row: HeatRow; tf:
       onFocus={() => onFocus({ group, row })}
       onClick={() => onFocus({ group, row })}
       className="text-left rounded-md border border-white/[0.07] px-1.5 pt-1.5 pb-1 min-h-[58px] transition-[transform,border-color] duration-150 hover:scale-[1.05] hover:border-white/40 focus:outline-none focus-visible:border-white/60"
-      style={{ background: heatColor(v, saturation(group, row, activeTf), row.invert) }}
+      style={{ background: heatColor(v, saturation(group, row, tf), row.invert) }}
     >
       <div className="flex items-center gap-1 leading-none">
         {row.flag && <span className="text-[11px]" aria-hidden>{row.flag}</span>}
@@ -138,36 +141,32 @@ function Tile({ group, row, tf, onFocus }: { group: HeatGroup; row: HeatRow; tf:
       </div>
       <div className="mt-1 text-[13px] font-extrabold tabular-nums leading-none text-white">{fmtChange(v, group.unit)}</div>
       <div className="mt-1 text-[9px] tabular-nums leading-none text-white/60 truncate">{row.priceText}</div>
-      {!group.dailyOnly && (
-        <div className="mt-1.5 flex gap-px h-[5px]" aria-hidden>
-          {HEAT_TFS.map((h) => (
-            <span
-              key={h}
-              className={`flex-1 rounded-[1px] ${h === tf ? 'outline outline-1 outline-white/80' : ''}`}
-              style={{ background: heatColor(row.perf[h], saturation(group, row, h), row.invert) }}
-            />
-          ))}
-        </div>
-      )}
+      <div className="mt-1.5 flex gap-px h-[5px]" aria-hidden>
+        {HEAT_TFS.map((h) => (
+          <span
+            key={h}
+            className={`flex-1 rounded-[1px] ${h === tf ? 'outline outline-1 outline-white/80' : ''}`}
+            style={{ background: heatColor(row.perf[h], saturation(group, row, h), row.invert) }}
+          />
+        ))}
+      </div>
     </button>
   );
 }
 
 function GroupHeader({ group, tf }: { group: HeatGroup; tf: HeatTF }) {
-  const activeTf: HeatTF = group.dailyOnly ? '1D' : tf;
-  const vals = group.rows.map((r) => r.perf[activeTf]).filter((v): v is number => v != null && isFinite(v));
+  const vals = group.rows.map((r) => r.perf[tf]).filter((v): v is number => v != null && isFinite(v));
   const up = vals.filter((v) => v > 0).length;
   const down = vals.filter((v) => v < 0).length;
   // Groups whose colour range differs from the legend say so explicitly.
   const ownRange = group.unit === 'bp' || (group.scale != null && group.scale !== 1);
-  const full = (group.unit === 'bp' ? BP_SATURATION : SATURATION[activeTf]) * (group.scale ?? 1);
+  const full = baseSaturation(group, tf) * (group.scale ?? 1);
   const fullText = `±${+full.toFixed(full < 1 ? 2 : 1)}${group.unit === 'bp' ? ' bp' : '%'}`;
   return (
     <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-[#1e293b]">
       <div className="flex items-center gap-1.5 min-w-0">
         <span className="text-sm" aria-hidden>{group.icon}</span>
         <h4 className="text-[11px] font-bold text-white uppercase tracking-wide truncate">{group.label}</h4>
-        {group.dailyOnly && <span className="text-[8px] px-1 rounded bg-white/5 text-gray-400">1D</span>}
       </div>
       {vals.length > 0 && (
         <div className="flex items-center gap-1.5 text-[9px] tabular-nums shrink-0">
@@ -188,7 +187,7 @@ function MatrixTable({ group, tf, onFocus }: { group: HeatGroup; tf: HeatTF; onF
           <th className="text-left font-semibold px-1 py-0.5">Instrument</th>
           <th className="text-right font-semibold px-1 py-0.5">Last</th>
           {HEAT_TFS.map((h) => (
-            <th key={h} className={`font-semibold px-1 py-0.5 w-[13%] ${h === tf && !group.dailyOnly ? 'text-white' : ''}`}>{h}</th>
+            <th key={h} className={`font-semibold px-1 py-0.5 w-[13%] ${h === tf ? 'text-white' : ''}`}>{h}</th>
           ))}
         </tr>
       </thead>
@@ -203,14 +202,14 @@ function MatrixTable({ group, tf, onFocus }: { group: HeatGroup; tf: HeatTF; onF
             </td>
             <td className="px-1 py-0.5 text-right tabular-nums text-gray-300 whitespace-nowrap">{row.priceText}</td>
             {HEAT_TFS.map((h) => {
-              const v = group.dailyOnly && h !== '1D' ? null : row.perf[h];
+              const v = row.perf[h];
               return (
                 <td
                   key={h}
                   className="px-1 py-1 text-center tabular-nums font-semibold text-white rounded-[2px] whitespace-nowrap"
                   style={{ background: heatColor(v, saturation(group, row, h), row.invert) }}
                 >
-                  {group.dailyOnly && h !== '1D' ? <span className="text-gray-600">·</span> : fmtChange(v, group.unit)}
+                  {fmtChange(v, group.unit)}
                 </td>
               );
             })}
@@ -303,7 +302,7 @@ export default function MarketHeatmap({ groups, loading, error, columnsClass = '
           <>
             <span className="font-semibold text-white">{live.row.flag} {live.row.name}</span>
             <span className="tabular-nums text-gray-300">{live.row.priceText}</span>
-            {(live.group.dailyOnly ? (['1D'] as HeatTF[]) : HEAT_TFS).map((h) => (
+            {HEAT_TFS.map((h) => (
               <span key={h} className="tabular-nums">
                 <span className="text-gray-500">{h} </span>
                 <span className={`font-semibold ${textTone(live.row.perf[h], live.row.invert)}`}>{fmtChange(live.row.perf[h], live.group.unit)}</span>

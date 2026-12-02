@@ -52,7 +52,8 @@ export async function GET(req: NextRequest) {
     const missing: string[] = [];
     for (const s of symbols) {
       const c = CACHE.get(s);
-      if (c && now - c.at < TTL) { if (c.data) data[s] = c.data; } else missing.push(s);
+      // A failed lookup is retried soon instead of blanking the tile for the full TTL.
+      if (c && now - c.at < (c.data ? TTL : 30_000)) { if (c.data) data[s] = c.data; } else missing.push(s);
     }
     if (missing.length) {
       const batches: string[][] = [];

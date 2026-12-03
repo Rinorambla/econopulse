@@ -6,6 +6,7 @@ import { useAuth } from '@/hooks/useAuth'
 import { normalizeSymbol } from '@/lib/symbol-resolver'
 import { ECON_BY_SYMBOL } from '@/lib/econ-catalog'
 import { createTimeIndex, type TimeIndex } from '@/lib/chart-time-anchor'
+import { ALT_TOOL_KEYS, CHART_TOOLS, TOOL_META, TOOL_STEPS, ChartClock, ChartToolRail, ToolIcon, toolHint, type DrawingTool } from './chart-tools'
 import {
   createChart,
   CandlestickSeries,
@@ -76,18 +77,15 @@ interface Props {
   leftSlot?: React.ReactNode
   /** Custom node rendered after the timeframe buttons (e.g. grouped actions menu). */
   rightSlot?: React.ReactNode
+  /** Custom node rendered at the start of the bottom bar (e.g. a fullscreen toggle). */
+  bottomSlot?: React.ReactNode
   /** Receives an imperative API to capture the chart as an image. */
   onChartApi?: (api: { screenshot: () => HTMLCanvasElement | null }) => void
   /** Color template for the chart engine (axes, grid, crosshair). */
   theme?: ChartThemeKey
 }
 
-export type DrawingTool =
-  | 'cursor' | 'crosshair'
-  | 'trendline' | 'ray' | 'arrow' | 'horizontal' | 'vertical'
-  | 'rect' | 'ellipse' | 'triangle' | 'parallel'
-  | 'fib-retr' | 'fib-ext'
-  | 'measure' | 'text' | 'alert'
+export type { DrawingTool } from './chart-tools'
 
 // ========== Chart themes (Black / Blue / Grey / White) ==========
 export type ChartThemeKey = 'black' | 'blue' | 'grey' | 'white'
@@ -114,7 +112,11 @@ interface Drawing {
   color: string
   text?: string
   width?: number
+  style?: 'solid' | 'dashed' | 'dotted'
+  locked?: boolean
+  hidden?: boolean
 }
+type XY = { x: number; y: number }
 
 // Shortest distance from point (px,py) to the segment (x1,y1)-(x2,y2). Used for
 // click hit-testing so the user can select a drawing by clicking near its line.
@@ -132,13 +134,42 @@ const DRAW_COLORS = ['#3b82f6', '#60a5fa', '#22c55e', '#eab308', '#f97316', '#ef
 const DRAW_WIDTHS = [1, 2, 3]
 
 
-const TOOL_STEPS: Record<DrawingTool, number> = {
-  cursor: 0, crosshair: 0,
-  trendline: 2, ray: 2, arrow: 2, horizontal: 1, vertical: 1,
-  rect: 2, ellipse: 2, triangle: 3, parallel: 3,
-  'fib-retr': 2, 'fib-ext': 2,
-  measure: 2, text: 1, alert: 1,
+const LINE_DASH: Record<string, number[]> = { solid: [], dashed: [7, 5], dotted: [2, 4] }
+
+// Price as printed on drawing labels (more decimals below 1).
+function fmtDrawPrice(v: number): string {
+  const a = Math.abs(v)
+  if (a >= 1000) return v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  return v.toFixed(a >= 1 || a === 0 ? 2 : 4)
 }
+function fmtVolume(v: number): string {
+  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`
+  if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)}K`
+  return String(Math.round(v))
+}
+// Dark text on light fills (white, yellow), white text otherwise.
+function isLightColor(hex: string): boolean {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim())
+  if (!m) return false
+  const n = parseInt(m[1], 16)
+  return (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255 > 0.62
+}
+
+// Shared by every chart on the page, so a drawing copied on one symbol can be
+// pasted on another.
+let drawingClipboard: Drawing | null = null
+// Keyboard shortcuts go to the chart the pointer was last over (multi-chart layouts).
+let activeChartToken: object | null = null
+
+type ScaleMode = 'normal' | 'log' | 'percent'
+const SCALE_MODE: Record<ScaleMode, PriceScaleMode> = {
+  normal: PriceScaleMode.Normal,
+  log: PriceScaleMode.Logarithmic,
+  percent: PriceScaleMode.Percentage,
+}
+const QUICK_RANGES: RangeKey[] = ['1D', '5D', '1M', '3M', '6M', 'YTD', '1Y', '5Y', 'MAX']
+const INTERVAL_SECONDS: Record<string, number> = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600 }
 const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1]
 const FIB_EXT_LEVELS = [0, 0.382, 0.618, 1, 1.272, 1.618, 2, 2.618]
 
@@ -218,25 +249,6 @@ const CHART_STYLES: { key: ChartStyle; icon: string; label: string }[] = [
   { key: 'area', icon: '📊', label: 'Area' },
   { key: 'baseline', icon: '⚖', label: 'Baseline' },
 ]
-const CHART_TOOLS: { id: DrawingTool; label: string }[] = [
-  { id: 'cursor', label: 'Cursor' },
-  { id: 'crosshair', label: 'Crosshair' },
-  { id: 'trendline', label: 'Trend Line' },
-  { id: 'ray', label: 'Ray' },
-  { id: 'arrow', label: 'Arrow' },
-  { id: 'horizontal', label: 'Horizontal Line' },
-  { id: 'vertical', label: 'Vertical Line' },
-  { id: 'rect', label: 'Rectangle' },
-  { id: 'ellipse', label: 'Ellipse' },
-  { id: 'triangle', label: 'Triangle' },
-  { id: 'parallel', label: 'Parallel Channel' },
-  { id: 'fib-retr', label: 'Fib Retracement' },
-  { id: 'fib-ext', label: 'Fib Extension' },
-  { id: 'measure', label: '📏 Measure' },
-  { id: 'text', label: 'Text / Note' },
-  { id: 'alert', label: '⏰ Price Alert' },
-]
-
 // Distinct colors for multi-symbol compare overlays
 const COMPARE_COLORS = ['#f472b6', '#22d3ee', '#a78bfa', '#34d399', '#fbbf24', '#fb7185']
 
@@ -1441,7 +1453,7 @@ function computeForceIndex(bars: Bar[], period = 13): (number | null)[] {
 }
 
 // ========== Component ==========
-export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChange, height = 520, className = '', activeTool: activeToolProp, onToolChange, leftSlot, rightSlot, onChartApi, theme = 'blue' }: Props) {
+export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChange, height = 520, className = '', activeTool: activeToolProp, onToolChange, leftSlot, rightSlot, bottomSlot, onChartApi, theme = 'blue' }: Props) {
   const themeTokens = CHART_THEMES[theme] || CHART_THEMES.blue
   const chartContainerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<IChartApi | null>(null)
@@ -1539,7 +1551,7 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   const badgeAreasRef = useRef<{ x: number; y: number; title: string; lines: string[]; color: string }[]>([])
   // Pre/after-hours quote for the TradingView-style legend badge inside the chart.
   const [extSession, setExtSession] = useState<{ label: 'Pre' | 'After'; price: number; pct: number | null } | null>(null)
-  const [crosshairData, setCrosshairData] = useState<{ time: string; o: number; h: number; l: number; c: number; v: number } | null>(null)
+  const [crosshairData, setCrosshairData] = useState<{ time: string; o: number; h: number; l: number; c: number; v: number; chg: number | null; chgPct: number | null } | null>(null)
 
   // Drawing state
   const [activeToolLocal, setActiveToolLocal] = useState<DrawingTool>('cursor')
@@ -1558,13 +1570,38 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   const [drawingsMap, setDrawingsMap] = useLocalStorage<Record<string, Drawing[]>>('mkt:drawingsMap', {})
   const drawingsSymKey = symbol.toUpperCase()
   const drawings = useMemo(() => drawingsMap[drawingsSymKey] || [], [drawingsMap, drawingsSymKey])
-  const setDrawings = useCallback((updater: Drawing[] | ((prev: Drawing[]) => Drawing[])) => {
+  // Writes the current symbol's slice without touching the undo history
+  // (used for bookkeeping that is not a user edit).
+  const setDrawingsRaw = useCallback((updater: Drawing[] | ((prev: Drawing[]) => Drawing[])) => {
     setDrawingsMap(prev => {
       const cur = prev[drawingsSymKey] || []
       const next = typeof updater === 'function' ? (updater as (p: Drawing[]) => Drawing[])(cur) : updater
-      return { ...prev, [drawingsSymKey]: next }
+      return next === cur ? prev : { ...prev, [drawingsSymKey]: next }
     })
   }, [setDrawingsMap, drawingsSymKey])
+  // Undo / redo: every user edit pushes the previous list of this symbol's
+  // drawings; the stacks are per symbol and live for the session.
+  const committedRef = useRef<Drawing[]>(drawings)
+  committedRef.current = drawings
+  const historyRef = useRef<{ key: string; undo: Drawing[][]; redo: Drawing[][] }>({ key: '', undo: [], redo: [] })
+  const [, setHistoryTick] = useState(0)
+  const historyFor = useCallback((key: string) => {
+    const h = historyRef.current
+    if (h.key !== key) { h.key = key; h.undo = []; h.redo = [] }
+    return h
+  }, [])
+  const setDrawings = useCallback((updater: Drawing[] | ((prev: Drawing[]) => Drawing[])) => {
+    const cur = committedRef.current
+    const next = typeof updater === 'function' ? (updater as (p: Drawing[]) => Drawing[])(cur) : updater
+    if (next === cur) return
+    const h = historyFor(drawingsSymKey)
+    h.undo.push(cur)
+    if (h.undo.length > 100) h.undo.shift()
+    h.redo = []
+    committedRef.current = next
+    setHistoryTick(t => t + 1)
+    setDrawingsRaw(next)
+  }, [setDrawingsRaw, drawingsSymKey, historyFor])
   const [pendingPts, setPendingPts] = useState<DrawPoint[]>([])
   const [hoverPt, setHoverPt] = useState<DrawPoint | null>(null)
   // Selected drawing + floating edit menu (click a drawing with the cursor tool)
@@ -1572,10 +1609,42 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   // Magnet: a new or dragged anchor sticks to the candle's open/high/low/close
   // when the pointer is within a few pixels of it.
   const [magnet, setMagnet] = useLocalStorage<boolean>('mkt:magnet', true)
+  // Keep the same tool armed after a drawing is placed.
+  const [stayInTool, setStayInTool] = useLocalStorage<boolean>('mkt:stayDraw', false)
+  const [lockAll, setLockAll] = useLocalStorage<boolean>('mkt:drawLock', false)
+  const [hideAll, setHideAll] = useLocalStorage<boolean>('mkt:drawHide', false)
+  // Colour / thickness of the last drawing the user styled; new drawings start from it.
+  const [drawDefaults, setDrawDefaults] = useLocalStorage<{ color: string; width?: number }>('mkt:drawDefaults', { color: '#3b82f6' })
+  // Price axis: linear, logarithmic or percent change from the first visible bar; optionally inverted.
+  const [scaleMode, setScaleMode] = useLocalStorage<ScaleMode>('mkt:scaleMode', 'normal')
+  const [scaleInvert, setScaleInvert] = useLocalStorage<boolean>('mkt:scaleInvert', false)
+  // Right-click menu on empty chart space.
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; price: number | null; pt: DrawPoint | null; flipX: boolean; flipY: boolean } | null>(null)
+  const [gotoOpen, setGotoOpen] = useState(false)
+  const [gotoVal, setGotoVal] = useState('')
+  const [gotoMsg, setGotoMsg] = useState('')
+  // How much chrome fits in the chart card (it can be a quarter of the screen in
+  // a multi-chart layout): 0 phone, 1 drawing rail, 2 + clock, 3 + quick ranges.
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [rootTier, setRootTier] = useState(0)
+  useEffect(() => {
+    const el = rootRef.current
+    if (!el) return
+    const measure = () => { const w = el.clientWidth; setRootTier(w >= 900 ? 3 : w >= 640 ? 2 : w >= 520 ? 1 : 0) }
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    measure()
+    return () => ro.disconnect()
+  }, [])
+  const chartToken = useRef<object>({})
+  useEffect(() => {
+    const token = chartToken.current
+    return () => { if (activeChartToken === token) activeChartToken = null }
+  }, [])
   const [drawMenu, setDrawMenu] = useState<{ x: number; y: number; id: number; flipX: boolean; flipY: boolean } | null>(null)
   // Inline text-note editor: rendered directly on the chart at the clicked point
   // (replaces window.prompt — works properly on iPhone/tablet keyboards too).
-  const [textDraft, setTextDraft] = useState<{ x: number; y: number; pt: DrawPoint; editId?: number } | null>(null)
+  const [textDraft, setTextDraft] = useState<{ x: number; y: number; pt: DrawPoint; editId?: number; callout?: DrawPoint[] } | null>(null)
   const [textDraftVal, setTextDraftVal] = useState('')
   const commitTextDraft = useCallback(() => {
     if (!textDraft) return
@@ -1583,6 +1652,9 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     if (txt) {
       if (textDraft.editId != null) {
         setDrawings(ds => ds.map(d => (d.id === textDraft.editId ? { ...d, text: txt } : d)))
+      } else if (textDraft.callout) {
+        const pts = textDraft.callout
+        setDrawings(ds => [...ds, { id: Date.now(), tool: 'callout' as DrawingTool, pts, color: '#fbbf24', text: txt }])
       } else {
         setDrawings(ds => [...ds, { id: Date.now(), tool: 'text' as DrawingTool, pts: [textDraft.pt], color: '#fbbf24', text: txt }])
       }
@@ -1687,6 +1759,15 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   // Bars + active indicators exposed to the canvas overlay renderer (volume profiles).
   const barsRef = useRef(bars); useEffect(() => { barsRef.current = bars }, [bars])
   const magnetRef = useRef(magnet); useEffect(() => { magnetRef.current = magnet }, [magnet])
+  const stayRef = useRef(stayInTool); stayRef.current = stayInTool
+  const lockAllRef = useRef(lockAll); lockAllRef.current = lockAll
+  const hideAllRef = useRef(hideAll); hideAllRef.current = hideAll
+  const drawDefaultsRef = useRef(drawDefaults); drawDefaultsRef.current = drawDefaults
+  const scaleModeRef = useRef(scaleMode); scaleModeRef.current = scaleMode
+  const scaleInvertRef = useRef(scaleInvert); scaleInvertRef.current = scaleInvert
+  const setActiveToolRef = useRef(setActiveTool); setActiveToolRef.current = setActiveTool
+  // Brush stroke being drawn (pointer held down).
+  const brushRef = useRef<{ pts: DrawPoint[]; x: number; y: number } | null>(null)
 
   // ── Time anchoring ────────────────────────────────────────────────────────
   // A drawing anchor is an instant, not a bar number: its position on screen is
@@ -1756,6 +1837,22 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       }
     }
     return { logical, price, t: index.logicalToTime(logical) ?? undefined }
+  }, [getTimeIndex])
+  // Pixel → anchor without snapping to a bar: a brush stroke follows the
+  // pointer exactly. The chart reports whole bar positions only, so the
+  // fraction is taken from the two neighbouring bar centres.
+  const freeAnchorAt = useCallback((x: number, y: number): DrawPoint | null => {
+    const chart = chartRef.current, main = mainSeriesRef.current
+    if (!chart || !main) return null
+    const ts = chart.timeScale()
+    const raw = ts.coordinateToLogical(x as any)
+    const price = main.coordinateToPrice(y)
+    if (raw == null || price == null) return null
+    const whole = raw as number
+    const xa = ts.logicalToCoordinate(whole as Logical), xb = ts.logicalToCoordinate((whole + 1) as Logical)
+    const logical = xa != null && xb != null && xb !== xa ? whole + (x - xa) / (xb - xa) : whole
+    const t = getTimeIndex().logicalToTime(logical)
+    return { logical: Math.round(logical * 1000) / 1000, price, t: t != null ? Math.round(t) : undefined }
   }, [getTimeIndex])
   // Extended-hours shading applies to plain US-listed equities/ETFs (the only
   // instruments Yahoo returns pre/post bars for). Futures, FX, crypto, ratios,
@@ -2134,13 +2231,13 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     try { ts.setVisibleLogicalRange({ from: center - half, to: center + half }) } catch { /* ignore */ }
   }, [])
   // Scroll left/right by a fraction of the current window width.
-  const scrollChart = useCallback((dir: -1 | 1) => {
+  const scrollChart = useCallback((dir: -1 | 1, fraction = 0.25) => {
     const chart = chartRef.current
     if (!chart) return
     const ts = chart.timeScale()
     const r = ts.getVisibleLogicalRange()
     if (!r) return
-    const shift = (r.to - r.from) * 0.25 * dir
+    const shift = (r.to - r.from) * fraction * dir
     try { ts.setVisibleLogicalRange({ from: r.from + shift, to: r.to + shift }) } catch { /* ignore */ }
   }, [])
   const resetChartView = useCallback(() => {
@@ -2205,7 +2302,8 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
         // Linear auto-scaling fills the vertical space with the real price range.
         // (A forced logarithmic axis squashed the candles into a thin middle band
         // on long ranges like MAX/5Y, leaving empty space top & bottom.)
-        mode: PriceScaleMode.Normal,
+        mode: SCALE_MODE[scaleModeRef.current] ?? PriceScaleMode.Normal,
+        invertScale: scaleInvertRef.current,
         autoScale: true,
       },
       timeScale: {
@@ -3002,10 +3100,20 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
         const d = new Date(param.time * 1000)
         timeStr = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
       }
+      // Volume and the change from the previous close come from the real bars
+      // (the series itself may be showing Heikin-Ashi candles or a line).
+      const bi = param.logical != null ? getTimeIndex().barIndexAt(param.logical as number) : null
+      const bar = bi != null ? bars[bi] : null
+      const prevClose = bi != null && bi > 0 ? bars[bi - 1].close : null
+      const extra = {
+        v: bar?.volume ?? 0,
+        chg: bar && prevClose ? bar.close - prevClose : null,
+        chgPct: bar && prevClose ? (bar.close / prevClose - 1) * 100 : null,
+      }
       if ('open' in data) {
-        setCrosshairData({ time: timeStr, o: data.open, h: data.high, l: data.low, c: data.close, v: 0 })
+        setCrosshairData({ time: timeStr, o: data.open, h: data.high, l: data.low, c: data.close, ...extra })
       } else if ('value' in data) {
-        setCrosshairData({ time: timeStr, o: data.value, h: data.value, l: data.value, c: data.value, v: 0 })
+        setCrosshairData({ time: timeStr, o: data.value, h: data.value, l: data.value, c: data.value, ...extra })
       }
     })
 
@@ -3014,6 +3122,8 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       const tool = activeToolRef.current
       if (!param.point || !mainSeriesRef.current) return
 
+      // The click that placed a drawing's last anchor must not also select it.
+      if (performance.now() < suppressClickRef.current) return
       // Cursor tool: clicking a drawing selects it and opens the edit menu.
       if (tool === 'cursor') {
         const id = hitTestDrawings(param.point.x, param.point.y)
@@ -3028,40 +3138,7 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
         }
         return
       }
-      if (tool === 'crosshair') return
-
-      const price = mainSeriesRef.current.coordinateToPrice(param.point.y)
-      const pt = anchorAt(param.point.x, param.point.y, true)
-      if (price == null || !pt) return
-
-      if (tool === 'alert') {
-        addAlert(Math.round(price * 100) / 100)
-        setActiveTool('cursor')
-        return
-      }
-
-      if (tool === 'text') {
-        // Open the inline note editor anchored at the clicked point (clamped so
-        // the input never overflows the chart on small screens).
-        const cw = chartContainerRef.current?.clientWidth ?? 0
-        const chH = chartContainerRef.current?.clientHeight ?? 0
-        setTextDraftVal('')
-        setTextDraft({ x: Math.max(4, Math.min(param.point.x, cw - 220)), y: Math.max(4, Math.min(param.point.y, chH - 40)), pt })
-        // Apply the tool once, then return to the cursor.
-        setActiveTool('cursor')
-        return
-      }
-
-      const need = TOOL_STEPS[tool] || 2
-      const next = [...pendingPtsRef.current, pt]
-      if (next.length >= need) {
-        setDrawings(d => [...d, { id: Date.now(), tool, pts: next, color: '#3b82f6' }])
-        setPendingPts([])
-        // Drawing finished — switch back to the cursor so it isn't redrawn on every click.
-        setActiveTool('cursor')
-      } else {
-        setPendingPts(next)
-      }
+      // Every other tool is placed by the pointer handlers (placeToolAt).
     })
 
     // Redraw overlay on visible range changes
@@ -3380,82 +3457,214 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       }
     }
 
+    // Drawings belong to the price pane: clipping them to it keeps a long line
+    // from running over the indicator panes below.
+    const mainPaneH = (() => {
+      try { const ps = (chart as any).paneSize?.(0); return ps?.height ? Math.min(H, ps.height as number) : H } catch { return H }
+    })()
+    const axisW = (() => { try { return chart.priceScale('right').width() || 0 } catch { return 0 } })()
+    const plotW = Math.max(0, W - axisW)
+    const seg = (p: XY, q: XY) => { ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke() }
+    // A point far past `to` on the line from → to (rays, extended lines).
+    const beyond = (from: XY, to: XY): XY => {
+      const dx = to.x - from.x, dy = to.y - from.y
+      const k = ((W + H) * 2) / (Math.hypot(dx, dy) || 1)
+      return { x: to.x + dx * k, y: to.y + dy * k }
+    }
+    const arrowHead = (tip: XY, ang: number, size = 10) => {
+      ctx.beginPath()
+      ctx.moveTo(tip.x, tip.y)
+      ctx.lineTo(tip.x - size * Math.cos(ang - Math.PI / 6), tip.y - size * Math.sin(ang - Math.PI / 6))
+      ctx.moveTo(tip.x, tip.y)
+      ctx.lineTo(tip.x - size * Math.cos(ang + Math.PI / 6), tip.y - size * Math.sin(ang + Math.PI / 6))
+      ctx.stroke()
+    }
+    // Small text plate, kept inside the plot area.
+    const plate = (label: string, x: number, y: number, color: string, centered = false) => {
+      ctx.save()
+      ctx.setLineDash([])
+      ctx.font = '11px ui-sans-serif, system-ui'
+      const tw = ctx.measureText(label).width + 10
+      const left = centered ? x - tw / 2 : x
+      // A label follows its drawing off screen rather than sticking to the edge.
+      if (left + tw < 0 || left > plotW || y < -16 || y > mainPaneH) { ctx.restore(); return }
+      const lx = Math.max(2, Math.min(plotW - tw - 2, left))
+      const ly = Math.max(2, Math.min(mainPaneH - 18, y))
+      ctx.globalAlpha = 0.92; ctx.fillStyle = themeRef.current.plate; ctx.fillRect(lx, ly, tw, 16)
+      ctx.globalAlpha = 1; ctx.fillStyle = color
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle'
+      ctx.fillText(label, lx + 5, ly + 8.5)
+      ctx.restore()
+    }
+    // Price tag on the right axis, like the chart's own last-price label.
+    const axisTag = (y: number, price: number, color: string) => {
+      // The percent axis shows changes, not prices: a price tag would not belong there.
+      if (axisW < 24 || y < 8 || y > mainPaneH - 8 || scaleModeRef.current === 'percent') return
+      ctx.save()
+      ctx.setLineDash([]); ctx.globalAlpha = 1
+      ctx.fillStyle = color
+      ctx.fillRect(plotW, y - 8, axisW, 16)
+      ctx.fillStyle = isLightColor(color) ? '#0b1120' : '#ffffff'
+      ctx.font = '11px ui-sans-serif, system-ui'
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle'
+      ctx.fillText(fmtDrawPrice(price), plotW + 6, y + 0.5)
+      ctx.restore()
+    }
+    // "34 bars, 12d" between two anchors.
+    const spanText = (p1: DrawPoint, p2: DrawPoint): string => {
+      const span = Math.round(Math.abs(pointLogical(p2) - pointLogical(p1)))
+      const secs = p1.t != null && p2.t != null ? Math.abs(p2.t - p1.t) : 0
+      const elapsed = secs >= 2 * 86400 ? `${Math.round(secs / 86400)}d` : secs >= 3600 ? `${Math.round(secs / 3600)}h` : secs ? `${Math.round(secs / 60)}m` : ''
+      return `${span} bars${elapsed ? `, ${elapsed}` : ''}`
+    }
+    const signed = (v: number, digits = 2) => `${v >= 0 ? '+' : ''}${v.toFixed(digits)}`
+
     const drawShape = (d: Drawing | { tool: DrawingTool; pts: DrawPoint[]; color: string; text?: string; width?: number }, isPreview = false, selected = false) => {
-      const pts = d.pts.map(toXY).filter(Boolean) as { x: number; y: number }[]
+      const full = d as Drawing
+      if (full.hidden) return
+      const pts = d.pts.map(toXY).filter(Boolean) as XY[]
       if (pts.length === 0) return
       ctx.save()
+      ctx.beginPath()
+      if (d.tool === 'vertical' || d.tool === 'crossline') ctx.rect(0, 0, plotW, H)
+      else ctx.rect(0, 0, plotW, mainPaneH)
+      ctx.clip()
+      // Price shown on the right axis once the clip is lifted.
+      let tagAt: { y: number; price: number } | null = null
       ctx.strokeStyle = d.color
       ctx.fillStyle = d.color
-      const baseW = (d as Drawing).width || 1.5
+      const baseW = full.width || 1.5
       ctx.lineWidth = isPreview ? 1 : (selected ? baseW + 1 : baseW)
-      if (isPreview) ctx.setLineDash([5, 4])
+      ctx.setLineDash(isPreview ? [5, 4] : LINE_DASH[full.style || 'solid'] || [])
       const [a, b, c] = pts
 
       switch (d.tool) {
         case 'trendline':
-          if (a && b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke() }
+          if (a && b) seg(a, b)
           break
         case 'ray':
-          if (a && b) {
-            const dx = b.x - a.x, dy = b.y - a.y
-            const len = Math.hypot(dx, dy) || 1
-            const far = { x: a.x + (dx / len) * (W + H) * 2, y: a.y + (dy / len) * (W + H) * 2 }
-            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(far.x, far.y); ctx.stroke()
-          }
+          if (a && b) seg(a, beyond(a, b))
+          break
+        case 'extended':
+          if (a && b) seg(beyond(b, a), beyond(a, b))
           break
         case 'arrow':
           if (a && b) {
-            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke()
-            const ang = Math.atan2(b.y - a.y, b.x - a.x)
-            const head = 10
-            ctx.beginPath()
-            ctx.moveTo(b.x, b.y)
-            ctx.lineTo(b.x - head * Math.cos(ang - Math.PI / 6), b.y - head * Math.sin(ang - Math.PI / 6))
-            ctx.moveTo(b.x, b.y)
-            ctx.lineTo(b.x - head * Math.cos(ang + Math.PI / 6), b.y - head * Math.sin(ang + Math.PI / 6))
-            ctx.stroke()
+            seg(a, b)
+            ctx.setLineDash([])
+            arrowHead(b, Math.atan2(b.y - a.y, b.x - a.x))
           }
           break
         case 'parallel':
           if (a && b && c) {
             // Base line a-b, parallel copy offset so it passes through c.
             const off = { x: c.x - b.x, y: c.y - b.y }
-            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke()
-            ctx.beginPath(); ctx.moveTo(a.x + off.x, a.y + off.y); ctx.lineTo(b.x + off.x, b.y + off.y); ctx.stroke()
+            seg(a, b)
+            seg({ x: a.x + off.x, y: a.y + off.y }, { x: b.x + off.x, y: b.y + off.y })
             ctx.globalAlpha = 0.08
             ctx.beginPath()
             ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y)
             ctx.lineTo(b.x + off.x, b.y + off.y); ctx.lineTo(a.x + off.x, a.y + off.y); ctx.closePath()
             ctx.fill(); ctx.globalAlpha = 1
-          }
+          } else if (a && b) seg(a, b)
+          break
+        case 'pitchfork':
+          if (a && b && c) {
+            // Median line from the pivot through the middle of the swing b-c,
+            // with a parallel tine from each end of that swing.
+            const m = { x: (b.x + c.x) / 2, y: (b.y + c.y) / 2 }
+            const dx = m.x - a.x, dy = m.y - a.y
+            seg(a, beyond(a, m))
+            seg(b, c)
+            seg(b, beyond(b, { x: b.x + dx, y: b.y + dy }))
+            seg(c, beyond(c, { x: c.x + dx, y: c.y + dy }))
+          } else if (a && b) seg(a, b)
           break
         case 'measure':
           if (a && b) {
-            const p0 = d.pts[0]?.price ?? 0
-            const p1 = d.pts[1]?.price ?? 0
-            const diff = p1 - p0
-            const pct = p0 ? (diff / p0) * 100 : 0
-            const up = diff >= 0
-            ctx.strokeStyle = up ? '#22c55e' : '#ef4444'
-            ctx.fillStyle = up ? '#22c55e' : '#ef4444'
+            const p0 = d.pts[0]?.price ?? 0, p1 = d.pts[1]?.price ?? 0
+            const diff = p1 - p0, pct = p0 ? (diff / p0) * 100 : 0
+            const col = diff >= 0 ? '#22c55e' : '#ef4444'
+            ctx.strokeStyle = col; ctx.fillStyle = col
             const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y)
             const w = Math.abs(b.x - a.x), h = Math.abs(b.y - a.y)
             ctx.globalAlpha = 0.12; ctx.fillRect(x, y, w, h); ctx.globalAlpha = 1
             ctx.strokeRect(x, y, w, h)
-            const label = `${up ? '+' : ''}${diff.toFixed(2)} (${up ? '+' : ''}${pct.toFixed(2)}%)`
-            ctx.font = '11px ui-sans-serif, system-ui'
-            const tw = ctx.measureText(label).width + 8
-            ctx.globalAlpha = 0.9; ctx.fillStyle = themeRef.current.plate
-            ctx.fillRect(b.x + 6, b.y - 9, tw, 16); ctx.globalAlpha = 1
-            ctx.fillStyle = up ? '#22c55e' : '#ef4444'
-            ctx.fillText(label, b.x + 10, b.y + 3)
+            plate(`${signed(diff, Math.abs(p0) >= 1 ? 2 : 4)} (${signed(pct)}%)  ·  ${spanText(d.pts[0], d.pts[1])}`, b.x + 6, b.y - 9, col)
           }
           break
+        case 'pricerange':
+          if (a && b) {
+            const p0 = d.pts[0].price, p1 = d.pts[1].price
+            const diff = p1 - p0, pct = p0 ? (diff / p0) * 100 : 0
+            const col = diff >= 0 ? '#22c55e' : '#ef4444'
+            const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x, x0 + 40)
+            const mx = (x0 + x1) / 2
+            ctx.strokeStyle = col; ctx.fillStyle = col
+            ctx.globalAlpha = 0.1; ctx.fillRect(x0, Math.min(a.y, b.y), x1 - x0, Math.abs(b.y - a.y)); ctx.globalAlpha = 1
+            seg({ x: x0, y: a.y }, { x: x1, y: a.y })
+            seg({ x: x0, y: b.y }, { x: x1, y: b.y })
+            seg({ x: mx, y: a.y }, { x: mx, y: b.y })
+            ctx.setLineDash([])
+            if (Math.abs(b.y - a.y) > 12) arrowHead({ x: mx, y: b.y }, b.y >= a.y ? Math.PI / 2 : -Math.PI / 2, 8)
+            plate(`${signed(diff, Math.abs(p0) >= 1 ? 2 : 4)} (${signed(pct)}%)`, mx, b.y < a.y ? b.y - 20 : b.y + 4, col, true)
+          }
+          break
+        case 'daterange':
+          if (a && b) {
+            const y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y, y0 + 40)
+            const my = (y0 + y1) / 2
+            ctx.globalAlpha = 0.1; ctx.fillRect(Math.min(a.x, b.x), y0, Math.abs(b.x - a.x), y1 - y0); ctx.globalAlpha = 1
+            seg({ x: a.x, y: y0 }, { x: a.x, y: y1 })
+            seg({ x: b.x, y: y0 }, { x: b.x, y: y1 })
+            seg({ x: a.x, y: my }, { x: b.x, y: my })
+            ctx.setLineDash([])
+            if (Math.abs(b.x - a.x) > 12) arrowHead({ x: b.x, y: my }, b.x >= a.x ? 0 : Math.PI, 8)
+            plate(spanText(d.pts[0], d.pts[1]), (a.x + b.x) / 2, y1 + 4, d.color, true)
+          }
+          break
+        case 'long':
+        case 'short': {
+          if (!(a && b)) break
+          const entry = d.pts[0].price, target = d.pts[1].price
+          // While the second click is pending the stop is previewed at half the reward.
+          const stop = d.pts[2]?.price ?? entry - (target - entry) / 2
+          const yS = main.priceToCoordinate(stop)
+          if (yS == null) break
+          const x0 = Math.min(a.x, b.x), w = Math.max(40, Math.abs(b.x - a.x))
+          ctx.setLineDash([])
+          ctx.globalAlpha = isPreview ? 0.12 : 0.2
+          ctx.fillStyle = '#089981'; ctx.fillRect(x0, Math.min(a.y, b.y), w, Math.abs(b.y - a.y))
+          ctx.fillStyle = '#f23645'; ctx.fillRect(x0, Math.min(a.y, yS), w, Math.abs(yS - a.y))
+          ctx.globalAlpha = 1
+          ctx.lineWidth = 1
+          ctx.strokeStyle = '#089981'; seg({ x: x0, y: b.y }, { x: x0 + w, y: b.y })
+          ctx.strokeStyle = '#f23645'; seg({ x: x0, y: yS }, { x: x0 + w, y: yS })
+          ctx.strokeStyle = 'rgba(226,232,240,0.9)'; seg({ x: x0, y: a.y }, { x: x0 + w, y: a.y })
+          const reward = Math.abs(target - entry), risk = Math.abs(entry - stop)
+          const pctT = entry ? (target / entry - 1) * 100 : 0
+          const pctS = entry ? (stop / entry - 1) * 100 : 0
+          const mid = x0 + w / 2
+          const targetOnTop = b.y < a.y
+          plate(`Target ${fmtDrawPrice(target)} (${signed(pctT)}%)`, mid, targetOnTop ? b.y - 20 : b.y + 4, '#34d399', true)
+          plate(`Stop ${fmtDrawPrice(stop)} (${signed(pctS)}%)`, mid, targetOnTop ? yS + 4 : yS - 20, '#f87171', true)
+          plate(`${target >= entry ? 'Long' : 'Short'} ${fmtDrawPrice(entry)}  ·  risk/reward ${risk > 0 ? (reward / risk).toFixed(2) : '0'}`, mid, a.y - 8, '#e2e8f0', true)
+          break
+        }
         case 'horizontal':
-          if (a) { ctx.beginPath(); ctx.moveTo(0, a.y); ctx.lineTo(W, a.y); ctx.stroke() }
+          if (a) { seg({ x: 0, y: a.y }, { x: plotW, y: a.y }); tagAt = { y: a.y, price: d.pts[0].price } }
+          break
+        case 'hray':
+          if (a) { seg(a, { x: plotW, y: a.y }); tagAt = { y: a.y, price: d.pts[0].price } }
           break
         case 'vertical':
-          if (a) { ctx.beginPath(); ctx.moveTo(a.x, 0); ctx.lineTo(a.x, H); ctx.stroke() }
+          if (a) seg({ x: a.x, y: 0 }, { x: a.x, y: H })
+          break
+        case 'crossline':
+          if (a) {
+            seg({ x: a.x, y: 0 }, { x: a.x, y: H })
+            if (a.y <= mainPaneH) { seg({ x: 0, y: a.y }, { x: plotW, y: a.y }); tagAt = { y: a.y, price: d.pts[0].price } }
+          }
           break
         case 'rect':
           if (a && b) {
@@ -3477,6 +3686,14 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
           if (a && b && c) {
             ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.lineTo(c.x, c.y); ctx.closePath()
             ctx.globalAlpha = 0.15; ctx.fill(); ctx.globalAlpha = 1; ctx.stroke()
+          } else if (a && b) seg(a, b)
+          break
+        case 'brush':
+          if (pts.length > 1) {
+            ctx.lineJoin = 'round'; ctx.lineCap = 'round'
+            ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y)
+            for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y)
+            ctx.stroke()
           }
           break
         case 'fib-retr':
@@ -3484,16 +3701,19 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
           if (!(a && b)) break
           const levels = d.tool === 'fib-retr' ? FIB_LEVELS : FIB_EXT_LEVELS
           const colors = ['#94a3b8', '#22c55e', '#10b981', '#eab308', '#f97316', '#ef4444', '#a855f7', '#ec4899']
-          const y0 = a.y, y1 = b.y
-          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke()
+          const p0 = d.pts[0].price, p1 = d.pts[1].price
+          seg(a, b)
           ctx.setLineDash([])
+          ctx.font = '10px ui-sans-serif, system-ui'
           levels.forEach((lv, i) => {
-            const y = y0 + (y1 - y0) * lv
+            // Levels are spaced in price, so they stay right on a log or percent axis.
+            const price = p0 + (p1 - p0) * lv
+            const y = main.priceToCoordinate(price)
+            if (y == null) return
             ctx.strokeStyle = colors[i % colors.length]
-            ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke()
+            seg({ x: 0, y }, { x: plotW, y })
             ctx.fillStyle = colors[i % colors.length]
-            ctx.font = '10px ui-sans-serif, system-ui'
-            ctx.fillText(`${(lv * 100).toFixed(1)}%`, 4, y - 2)
+            ctx.fillText(`${(lv * 100).toFixed(1)}%  ${fmtDrawPrice(price)}`, 4, y - 2)
           })
           break
         }
@@ -3506,20 +3726,53 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
             ctx.beginPath(); ctx.arc(a.x, a.y, 3, 0, Math.PI * 2); ctx.fill()
           }
           break
+        case 'callout':
+          if (a && b) {
+            // Leader line from the point of interest to the note's box.
+            seg(a, b)
+            ctx.setLineDash([])
+            ctx.beginPath(); ctx.arc(a.x, a.y, 3, 0, Math.PI * 2); ctx.fill()
+            const txt = d.text || ''
+            ctx.font = '12px ui-sans-serif, system-ui'
+            const tw = Math.max(36, ctx.measureText(txt).width + 16)
+            ctx.globalAlpha = 0.94; ctx.fillStyle = themeRef.current.plate; ctx.fillRect(b.x - tw / 2, b.y - 12, tw, 24); ctx.globalAlpha = 1
+            ctx.strokeRect(b.x - tw / 2, b.y - 12, tw, 24)
+            ctx.fillStyle = d.color; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
+            ctx.fillText(txt, b.x, b.y + 0.5)
+          }
+          break
+        case 'pricelabel':
+          if (a) {
+            const txt = fmtDrawPrice(d.pts[0].price)
+            ctx.setLineDash([])
+            ctx.font = '600 11px ui-sans-serif, system-ui'
+            const tw = ctx.measureText(txt).width + 12
+            ctx.beginPath()
+            ctx.moveTo(a.x, a.y); ctx.lineTo(a.x + 8, a.y - 9); ctx.lineTo(a.x + 8 + tw, a.y - 9)
+            ctx.lineTo(a.x + 8 + tw, a.y + 9); ctx.lineTo(a.x + 8, a.y + 9); ctx.closePath()
+            ctx.fill()
+            ctx.fillStyle = isLightColor(d.color) ? '#0b1120' : '#ffffff'
+            ctx.textAlign = 'left'; ctx.textBaseline = 'middle'
+            ctx.fillText(txt, a.x + 14, a.y + 0.5)
+          }
+          break
       }
       // Selection handles: draggable squares at each anchor of the selected drawing.
       // Sized for finger taps so endpoints are easy to grab and stretch on mobile.
       if (selected && !isPreview) {
         ctx.setLineDash([])
         ctx.lineWidth = 1.5
-        for (const p of pts) {
-          ctx.fillStyle = '#0ea5e9'
+        const fixed = !!full.locked || lockAllRef.current
+        // A brush stroke only marks its two ends; other drawings mark every anchor.
+        const marks = d.tool === 'brush' ? [pts[0], pts[pts.length - 1]] : pts
+        for (const p of marks) {
+          ctx.fillStyle = fixed ? '#475569' : '#0ea5e9'
           ctx.strokeStyle = '#ffffff'
           ctx.fillRect(p.x - 5, p.y - 5, 10, 10)
           ctx.strokeRect(p.x - 5, p.y - 5, 10, 10)
         }
         // Read-out for a selected line: move, bars spanned and elapsed time.
-        if ((d.tool === 'trendline' || d.tool === 'ray' || d.tool === 'arrow') && a && b && d.pts.length >= 2) {
+        if ((d.tool === 'trendline' || d.tool === 'ray' || d.tool === 'extended' || d.tool === 'arrow') && a && b && d.pts.length >= 2) {
           const [p1, p2] = d.pts
           const pct = p1.price ? (p2.price / p1.price - 1) * 100 : 0
           const span = Math.round(Math.abs(pointLogical(p2) - pointLogical(p1)))
@@ -3540,9 +3793,15 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
         }
       }
       ctx.restore()
+      if (tagAt && !isPreview) axisTag(tagAt.y, tagAt.price, d.color)
     }
 
-    drawingsRef.current.forEach(d => drawShape(d, false, d.id === selectedDrawingIdRef.current))
+    if (!hideAllRef.current) drawingsRef.current.forEach(d => drawShape(d, false, d.id === selectedDrawingIdRef.current))
+    // Brush stroke in progress.
+    const liveBrush = brushRef.current
+    if (liveBrush && liveBrush.pts.length > 1) {
+      drawShape({ tool: 'brush', pts: liveBrush.pts, color: drawDefaultsRef.current.color, width: drawDefaultsRef.current.width || 2 })
+    }
 
     // ===== Earnings (E) + Dividend (D) badge lane — bottom of the price pane,
     // TradingView-style, so report dates never cover the candles. Daily+ only.
@@ -3608,10 +3867,69 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   }, [pointLogical, pointX])
 
   // Trigger redraw on drawings/pending/hover/tool changes
-  useEffect(() => { requestAnimationFrame(redrawOverlay) }, [drawings, pendingPts, hoverPt, activeTool, selectedDrawingId, indicators, redrawOverlay, bars, earningsMarks, dividendMarks])
+  useEffect(() => { requestAnimationFrame(redrawOverlay) }, [drawings, pendingPts, hoverPt, activeTool, selectedDrawingId, indicators, redrawOverlay, bars, earningsMarks, dividendMarks, hideAll, lockAll])
 
-  const clearDrawings = useCallback(() => { setDrawings([]); setPendingPts([]); setSelectedDrawingId(null); setDrawMenu(null) }, [setDrawings])
-  const undoDrawing = useCallback(() => { setDrawings(d => d.slice(0, -1)); setSelectedDrawingId(null); setDrawMenu(null) }, [setDrawings])
+  const clearDrawings = useCallback(() => {
+    if (committedRef.current.length) setDrawings([])
+    setPendingPts([]); setSelectedDrawingId(null); setDrawMenu(null)
+  }, [setDrawings])
+  const undoDrawing = useCallback(() => {
+    const h = historyFor(drawingsSymKey)
+    const cur = committedRef.current
+    let prev: Drawing[]
+    if (h.undo.length) prev = h.undo.pop()!
+    // Nothing recorded in this session (e.g. after a reload): step back one drawing.
+    else if (cur.length) prev = cur.slice(0, -1)
+    else return
+    h.redo.push(cur)
+    committedRef.current = prev
+    setDrawingsRaw(prev)
+    setHistoryTick(t => t + 1)
+    setSelectedDrawingId(null); setDrawMenu(null)
+  }, [historyFor, drawingsSymKey, setDrawingsRaw])
+  const redoDrawing = useCallback(() => {
+    const h = historyFor(drawingsSymKey)
+    const next = h.redo.pop()
+    if (!next) return
+    h.undo.push(committedRef.current)
+    committedRef.current = next
+    setDrawingsRaw(next)
+    setHistoryTick(t => t + 1)
+    setSelectedDrawingId(null); setDrawMenu(null)
+  }, [historyFor, drawingsSymKey, setDrawingsRaw])
+
+  // Price-axis mode (linear / log / percent, inverted) applied to the live chart.
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
+    try {
+      chart.priceScale('right').applyOptions({ mode: SCALE_MODE[scaleMode] ?? PriceScaleMode.Normal, invertScale: scaleInvert })
+    } catch { /* chart is being rebuilt; the new one reads the same setting */ }
+    requestAnimationFrame(() => requestAnimationFrame(redrawOverlay))
+  }, [scaleMode, scaleInvert, redrawOverlay])
+  const autoFitPrice = useCallback(() => {
+    try { chartRef.current?.priceScale('right').applyOptions({ autoScale: true }) } catch { /* ignore */ }
+    requestAnimationFrame(() => requestAnimationFrame(redrawOverlay))
+  }, [redrawOverlay])
+
+  // Centre the view on a calendar date. Returns '' or the reason it could not.
+  const goToDate = useCallback((iso: string): string => {
+    const chart = chartRef.current, b = barsRef.current
+    if (!chart || !b.length) return 'The chart is still loading.'
+    const t = Math.floor(new Date(`${iso}T00:00:00Z`).getTime() / 1000)
+    if (!iso || !Number.isFinite(t)) return 'Pick a date first.'
+    const day = (sec: number) => new Date(sec * 1000).toISOString().slice(0, 10)
+    if (t < b[0].time - 86400 || t > b[b.length - 1].time + 86400) {
+      return `This timeframe is loaded from ${day(b[0].time)} to ${day(b[b.length - 1].time)}. Pick a longer one to reach that date.`
+    }
+    const l = getTimeIndex().timeToLogical(t)
+    if (l == null) return 'The chart is still loading.'
+    const ts = chart.timeScale()
+    const r = ts.getVisibleLogicalRange()
+    const half = r ? (r.to - r.from) / 2 : 60
+    try { ts.setVisibleLogicalRange({ from: l - half, to: l + half }) } catch { return 'The chart is still loading.' }
+    return ''
+  }, [getTimeIndex])
 
   // Map a drawing point to pixel coords using the live chart/series scales.
   const ptToXY = useCallback((p: DrawPoint): { x: number; y: number } | null => {
@@ -3630,7 +3948,7 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   useEffect(() => {
     if (!bars.length) return
     const index = getTimeIndex()
-    setDrawings(list => {
+    setDrawingsRaw(list => {
       let changed = false
       const next = list.map(d => {
         const pts = d.pts.map(p => {
@@ -3657,42 +3975,77 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     const W = container?.clientWidth ?? 0
     const H = container?.clientHeight ?? 0
     const TOL = 7
+    if (hideAllRef.current) return null
     const list = drawingsRef.current
+    const near = (p: XY, q: XY) => distToSegment(px, py, p.x, p.y, q.x, q.y) <= TOL
+    const beyond = (from: XY, to: XY): XY => {
+      const dx = to.x - from.x, dy = to.y - from.y
+      const k = ((W + H) * 2) / (Math.hypot(dx, dy) || 1)
+      return { x: to.x + dx * k, y: to.y + dy * k }
+    }
+    const inBox = (x0: number, y0: number, x1: number, y1: number) =>
+      px >= Math.min(x0, x1) - TOL && px <= Math.max(x0, x1) + TOL && py >= Math.min(y0, y1) - TOL && py <= Math.max(y0, y1) + TOL
     for (let i = list.length - 1; i >= 0; i--) {
       const d = list[i]
+      if (d.hidden) continue
       const xy = d.pts.map(ptToXY)
       if (xy.some(p => !p)) continue
-      const [a, b, c] = xy as { x: number; y: number }[]
+      const all = xy as XY[]
+      const [a, b, c] = all
       let hit = false
       switch (d.tool) {
         case 'trendline':
-          if (a && b) hit = distToSegment(px, py, a.x, a.y, b.x, b.y) <= TOL
+        case 'arrow':
+          if (a && b) hit = near(a, b)
           break
         case 'ray':
-        case 'arrow':
-          if (a && b) hit = distToSegment(px, py, a.x, a.y, b.x, b.y) <= TOL
+          if (a && b) hit = near(a, beyond(a, b))
+          break
+        case 'extended':
+          if (a && b) hit = near(beyond(b, a), beyond(a, b))
           break
         case 'parallel':
           if (a && b && c) {
             const ox = c.x - b.x, oy = c.y - b.y
-            hit = (
-              distToSegment(px, py, a.x, a.y, b.x, b.y) <= TOL ||
-              distToSegment(px, py, a.x + ox, a.y + oy, b.x + ox, b.y + oy) <= TOL
-            )
+            hit = near(a, b) || near({ x: a.x + ox, y: a.y + oy }, { x: b.x + ox, y: b.y + oy })
+          }
+          break
+        case 'pitchfork':
+          if (a && b && c) {
+            const m = { x: (b.x + c.x) / 2, y: (b.y + c.y) / 2 }
+            const dx = m.x - a.x, dy = m.y - a.y
+            hit = near(a, beyond(a, m)) || near(b, c)
+              || near(b, beyond(b, { x: b.x + dx, y: b.y + dy }))
+              || near(c, beyond(c, { x: c.x + dx, y: c.y + dy }))
           }
           break
         case 'measure':
+          if (a && b) hit = inBox(a.x, a.y, b.x, b.y)
+          break
+        case 'pricerange':
+          if (a && b) hit = inBox(Math.min(a.x, b.x), a.y, Math.max(a.x, b.x, Math.min(a.x, b.x) + 40), b.y)
+          break
+        case 'daterange':
+          if (a && b) hit = inBox(a.x, Math.min(a.y, b.y), b.x, Math.max(a.y, b.y, Math.min(a.y, b.y) + 40))
+          break
+        case 'long':
+        case 'short':
           if (a && b) {
-            const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x)
-            const y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y)
-            hit = px >= x0 - TOL && px <= x1 + TOL && py >= y0 - TOL && py <= y1 + TOL
+            const x0 = Math.min(a.x, b.x)
+            hit = inBox(x0, Math.min(a.y, b.y, c ? c.y : a.y), x0 + Math.max(40, Math.abs(b.x - a.x)), Math.max(a.y, b.y, c ? c.y : a.y))
           }
           break
         case 'horizontal':
           if (a) hit = Math.abs(py - a.y) <= TOL
           break
+        case 'hray':
+          if (a) hit = Math.abs(py - a.y) <= TOL && px >= a.x - TOL
+          break
         case 'vertical':
           if (a) hit = Math.abs(px - a.x) <= TOL
+          break
+        case 'crossline':
+          if (a) hit = Math.abs(px - a.x) <= TOL || Math.abs(py - a.y) <= TOL
           break
         case 'rect':
           if (a && b) {
@@ -3715,27 +4068,38 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
           }
           break
         case 'triangle':
-          if (a && b && c) {
-            hit = (
-              distToSegment(px, py, a.x, a.y, b.x, b.y) <= TOL ||
-              distToSegment(px, py, b.x, b.y, c.x, c.y) <= TOL ||
-              distToSegment(px, py, c.x, c.y, a.x, a.y) <= TOL
-            )
-          }
+          if (a && b && c) hit = near(a, b) || near(b, c) || near(c, a)
+          break
+        case 'brush':
+          for (let k = 1; k < all.length && !hit; k++) hit = near(all[k - 1], all[k])
           break
         case 'fib-retr':
         case 'fib-ext':
           if (a && b) {
-            if (distToSegment(px, py, a.x, a.y, b.x, b.y) <= TOL) { hit = true; break }
+            if (near(a, b)) { hit = true; break }
             // Levels are grabbable only within the fib's own x-span, otherwise a
             // fib on screen hijacks every chart pan attempt.
             const x0 = Math.min(a.x, b.x) - TOL, x1 = Math.max(a.x, b.x) + TOL
             const levels = d.tool === 'fib-retr' ? FIB_LEVELS : FIB_EXT_LEVELS
-            hit = px >= x0 && px <= x1 && levels.some(lv => Math.abs(py - (a.y + (b.y - a.y) * lv)) <= TOL)
+            const main = mainSeriesRef.current
+            const p0 = d.pts[0].price, p1 = d.pts[1].price
+            hit = !!main && px >= x0 && px <= x1 && levels.some(lv => {
+              const y = main.priceToCoordinate(p0 + (p1 - p0) * lv)
+              return y != null && Math.abs(py - y) <= TOL
+            })
           }
           break
         case 'text':
           if (a) hit = Math.abs(px - a.x) <= 70 && Math.abs(py - a.y) <= 14
+          break
+        case 'callout':
+          if (a && b) {
+            const half = Math.max(18, ((d.text || '').length * 7 + 16) / 2)
+            hit = near(a, b) || inBox(b.x - half, b.y - 12, b.x + half, b.y + 12)
+          }
+          break
+        case 'pricelabel':
+          if (a) hit = px >= a.x - TOL && px <= a.x + 20 + fmtDrawPrice(d.pts[0].price).length * 7 && Math.abs(py - a.y) <= 11
           break
       }
       if (hit) return d.id
@@ -3744,17 +4108,25 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     return null
   }, [ptToXY])
 
+  const patchDrawing = useCallback((id: number, patch: Partial<Drawing>) => {
+    setDrawings(list => list.map(d => (d.id === id ? { ...d, ...patch } : d)))
+  }, [setDrawings])
+
   const updateSelectedColor = useCallback((color: string) => {
     const id = selectedDrawingIdRef.current
     if (id == null) return
-    setDrawings(list => list.map(d => d.id === id ? { ...d, color } : d))
-  }, [setDrawings])
+    patchDrawing(id, { color })
+    // Notes keep their own amber default; every other tool remembers the choice.
+    const tool = drawingsRef.current.find(d => d.id === id)?.tool
+    if (tool !== 'text' && tool !== 'callout') setDrawDefaults(prev => ({ ...prev, color }))
+  }, [patchDrawing, setDrawDefaults])
 
   const updateSelectedWidth = useCallback((width: number) => {
     const id = selectedDrawingIdRef.current
     if (id == null) return
-    setDrawings(list => list.map(d => d.id === id ? { ...d, width } : d))
-  }, [setDrawings])
+    patchDrawing(id, { width })
+    setDrawDefaults(prev => ({ ...prev, width }))
+  }, [patchDrawing, setDrawDefaults])
 
   const deleteSelected = useCallback(() => {
     const id = selectedDrawingIdRef.current
@@ -3764,20 +4136,90 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     setDrawMenu(null)
   }, [setDrawings])
 
-  // Keyboard: Delete removes the selected drawing, Escape deselects / cancels.
+  // Duplicate a drawing a few bars to the right of the original and select it.
+  const cloneDrawing = useCallback((src: Drawing) => {
+    const index = getTimeIndex()
+    const pts = src.pts.map(p => {
+      const l = pointLogical(p) + 3
+      return { ...p, logical: l, t: index.logicalToTime(l) ?? p.t }
+    })
+    const copy: Drawing = { ...src, id: Date.now(), pts, locked: false, hidden: false }
+    setDrawings(list => [...list, copy])
+    setSelectedDrawingId(copy.id)
+    setDrawMenu(null)
+  }, [getTimeIndex, pointLogical, setDrawings])
+
+  // Rows of the "drawings on this chart" list in the left rail.
+  const railObjects = useMemo(() => drawings.map(d => ({
+    id: d.id, tool: d.tool, color: d.color, hidden: !!d.hidden, locked: !!d.locked,
+    note: d.text ? d.text : d.tool === 'vertical' || d.tool === 'brush' || !d.pts[0] ? '' : fmtDrawPrice(d.pts[0].price),
+  })), [drawings])
+  const onRailObject = useCallback((id: number, action: 'select' | 'hide' | 'lock' | 'delete') => {
+    const d = drawingsRef.current.find(x => x.id === id)
+    if (!d) return
+    if (action === 'hide') { patchDrawing(id, { hidden: !d.hidden }); return }
+    if (action === 'lock') { patchDrawing(id, { locked: !d.locked }); return }
+    if (action === 'delete') {
+      setDrawings(list => list.filter(x => x.id !== id))
+      if (selectedDrawingIdRef.current === id) { setSelectedDrawingId(null); setDrawMenu(null) }
+      return
+    }
+    setActiveToolRef.current('cursor')
+    setSelectedDrawingId(id)
+    // Bring the drawing into view when it sits outside the visible window.
+    const ts = chartRef.current?.timeScale()
+    const r = ts?.getVisibleLogicalRange()
+    const l = d.pts[0] ? pointLogical(d.pts[0]) : null
+    if (ts && r && l != null && (l < r.from || l > r.to)) {
+      const half = (r.to - r.from) / 2
+      try { ts.setVisibleLogicalRange({ from: l - half, to: l + half }) } catch { /* ignore */ }
+    }
+  }, [patchDrawing, pointLogical, setDrawings])
+
+  // Keyboard shortcuts. They act on the chart the pointer was last over, so a
+  // multi-chart layout does not answer four times.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
-      if (e.key === 'Delete' && selectedDrawingIdRef.current != null) {
-        e.preventDefault(); deleteSelected()
-      } else if (e.key === 'Escape') {
-        setSelectedDrawingId(null); setDrawMenu(null); setPendingPts([])
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return
+      if (activeChartToken && activeChartToken !== chartToken.current) return
+      const mod = e.ctrlKey || e.metaKey
+      if (e.key === 'Escape') {
+        setSelectedDrawingId(null); setDrawMenu(null); setPendingPts([]); setCtxMenu(null); setGotoOpen(false)
+        if (activeToolRef.current !== 'cursor') setActiveToolRef.current('cursor')
+        return
       }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedDrawingIdRef.current != null) {
+        e.preventDefault(); deleteSelected()
+        return
+      }
+      if (mod && !e.altKey) {
+        const k = e.key.toLowerCase()
+        if (k === 'z') { e.preventDefault(); if (e.shiftKey) redoDrawing(); else undoDrawing() }
+        else if (k === 'y') { e.preventDefault(); redoDrawing() }
+        else if (k === 'c' && selectedDrawingIdRef.current != null && !window.getSelection()?.toString()) {
+          const d = drawingsRef.current.find(x => x.id === selectedDrawingIdRef.current)
+          if (d) { drawingClipboard = { ...d, pts: d.pts.map(p => ({ ...p })) }; e.preventDefault() }
+        } else if (k === 'v' && drawingClipboard) { e.preventDefault(); cloneDrawing(drawingClipboard) }
+        return
+      }
+      if (e.altKey && !mod) {
+        const tool = ALT_TOOL_KEYS[e.code]
+        if (tool) { e.preventDefault(); setActiveToolRef.current(tool) }
+        else if (e.code === 'KeyR') { e.preventDefault(); resetChartView(); autoFitPrice() }
+        else if (e.code === 'KeyL') { e.preventDefault(); setScaleMode(m => (m === 'log' ? 'normal' : 'log')) }
+        else if (e.code === 'KeyP') { e.preventDefault(); setScaleMode(m => (m === 'percent' ? 'normal' : 'percent')) }
+        else if (e.code === 'KeyI') { e.preventDefault(); setScaleInvert(v => !v) }
+        else if (e.code === 'KeyG') { e.preventDefault(); setGotoMsg(''); setGotoOpen(true) }
+        return
+      }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); scrollChart(-1, 0.05) }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); scrollChart(1, 0.05) }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [deleteSelected])
+  }, [deleteSelected, undoDrawing, redoDrawing, cloneDrawing, resetChartView, autoFitPrice, scrollChart, setScaleMode, setScaleInvert])
 
   // Pixel → drawing point (inverse of ptToXY); used while dragging so the shape
   // follows the pointer in data space. A single anchor uses the magnet; a whole
@@ -3787,9 +4229,12 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   // Return which anchor handle of a drawing (if any) sits under the pixel. Larger
   // tolerance for touch so endpoints are easy to grab with a finger.
   const grabHandleAt = useCallback((px: number, py: number, tol = 10): { id: number; idx: number } | null => {
+    if (hideAllRef.current) return null
     const list = drawingsRef.current
     for (let i = list.length - 1; i >= 0; i--) {
       const d = list[i]
+      // A brush stroke has no editable anchors: it only moves as a whole.
+      if (d.hidden || d.tool === 'brush') continue
       const xy = d.pts.map(ptToXY)
       for (let j = 0; j < xy.length; j++) {
         const p = xy[j]
@@ -3802,25 +4247,126 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   // ===== Drawing drag/resize =====
   // Drag an endpoint to stretch a trend line, or drag the body to move the whole
   // shape. Works for every drawing (line, fib, rect, ellipse, triangle, text).
+  // Places the armed drawing tool at a pixel of the chart. Driven by the pointer
+  // handlers below rather than the chart's click event, which drops the second
+  // of two quick clicks while it waits to see whether they form a double click.
+  const suppressClickRef = useRef(0)
+  const placeToolAt = (x: number, y: number) => {
+    const tool = activeToolRef.current
+    const main = mainSeriesRef.current
+    if (!main || tool === 'cursor' || tool === 'crosshair' || tool === 'brush') return
+    suppressClickRef.current = performance.now() + 400
+    if (tool === 'eraser') {
+      const id = hitTestDrawings(x, y)
+      if (id != null) setDrawings(list => list.filter(d => d.id !== id))
+      return
+    }
+
+    const price = main.coordinateToPrice(y)
+    const pt = anchorAt(x, y, true)
+    if (price == null || !pt) return
+    const setPending = (pts: DrawPoint[]) => { pendingPtsRef.current = pts; setPendingPts(pts) }
+    // A placed drawing hands control back to the cursor, unless the user asked
+    // to stay in drawing mode.
+    const finish = () => { if (stayRef.current) setPending([]); else setActiveTool('cursor') }
+
+    if (tool === 'alert') {
+      addAlert(Math.round(price * 100) / 100)
+      setActiveTool('cursor')
+      return
+    }
+
+    // Inline note editor position (clamped so the input never overflows the
+    // chart on small screens).
+    const cw = chartContainerRef.current?.clientWidth ?? 0
+    const chH = chartContainerRef.current?.clientHeight ?? 0
+    const editorAt = { x: Math.max(4, Math.min(x, cw - 220)), y: Math.max(4, Math.min(y, chH - 40)) }
+    if (tool === 'text') {
+      setTextDraftVal('')
+      setTextDraft({ ...editorAt, pt })
+      setActiveTool('cursor')
+      return
+    }
+
+    const need = TOOL_STEPS[tool] || 2
+    const next = [...pendingPtsRef.current, pt]
+    if (next.length < need) { setPending(next); return }
+
+    if (tool === 'callout') {
+      // Both anchors are placed: type the note where its label will sit.
+      setTextDraftVal('')
+      setTextDraft({ ...editorAt, pt, callout: next })
+      setActiveTool('cursor')
+      return
+    }
+
+    const look = drawDefaultsRef.current
+    let kind: DrawingTool = tool
+    let pts = next
+    if (tool === 'long' || tool === 'short') {
+      const [entry, target] = next
+      if (target.price === entry.price) { setPending([entry]); return }
+      // The side follows the target; the stop starts at half the reward (2:1)
+      // and is then dragged where the user wants it.
+      kind = target.price > entry.price ? 'long' : 'short'
+      pts = [entry, target, { ...target, price: entry.price - (target.price - entry.price) / 2 }]
+    }
+    setDrawings(d => [...d, { id: Date.now(), tool: kind, pts, color: look.color, ...(look.width ? { width: look.width } : {}) }])
+    finish()
+  }
+  const placeToolRef = useRef(placeToolAt); placeToolRef.current = placeToolAt
+  // Press that may turn into a tool placement (released on the same spot).
+  const tapRef = useRef<{ x: number; y: number; id: number } | null>(null)
+
   const dragRef = useRef<{
-    id: number; idx: number; moved: boolean
+    id: number; idx: number; moved: boolean; tool: DrawingTool
     startX: number; startY: number
-    origPts: DrawPoint[]; origXY: { x: number; y: number }[]
+    origPts: DrawPoint[]; origXY: XY[]
   } | null>(null)
 
   useEffect(() => {
     const el = chartContainerRef.current
     if (!el) return
 
-    const localXY = (e: PointerEvent) => {
+    const localXY = (e: { clientX: number; clientY: number }) => {
       const rect = el.getBoundingClientRect()
       return { x: e.clientX - rect.left, y: e.clientY - rect.top }
     }
+    // Freeze chart pan/zoom + page scroll while the pointer works on a drawing.
+    const freeze = (e: PointerEvent) => {
+      chartRef.current?.applyOptions({ handleScroll: false, handleScale: false })
+      el.style.touchAction = 'none'
+      try { el.setPointerCapture(e.pointerId) } catch { /* ignore */ }
+    }
+    // Re-enable EVERY scroll flag: `handleScroll: false` zeroed them all, so a
+    // partial restore would leave mouse pan/wheel dead (chart "frozen" bug).
+    const thaw = (e: PointerEvent) => {
+      chartRef.current?.applyOptions({
+        handleScroll: { pressedMouseMove: true, mouseWheel: true, horzTouchDrag: true, vertTouchDrag: true },
+        handleScale: true,
+      })
+      el.style.touchAction = 'none'
+      try { el.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
+    }
 
     const onDown = (e: PointerEvent) => {
-      if (activeToolRef.current !== 'cursor') return
       if (e.button != null && e.button !== 0) return
       const { x, y } = localXY(e)
+      // Brush: the stroke starts under the pointer and follows it until release.
+      if (activeToolRef.current === 'brush') {
+        const p = freeAnchorAt(x, y)
+        if (!p) return
+        freeze(e)
+        brushRef.current = { pts: [p], x, y }
+        e.preventDefault(); e.stopPropagation()
+        return
+      }
+      if (activeToolRef.current !== 'cursor') {
+        // A tool is armed: a release on the same spot places an anchor, while
+        // a drag still pans the chart.
+        if (activeToolRef.current !== 'crosshair') tapRef.current = { x, y, id: e.pointerId }
+        return
+      }
       const touch = e.pointerType === 'touch'
       // E/D badge tap → show earnings/dividend details popup.
       const hitBadge = badgeAreasRef.current.find(b => Math.hypot(x - b.x, y - b.y) <= (touch ? 14 : 10))
@@ -3837,13 +4383,11 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       // (no move) selects it via subscribeClick; only a selected drawing is draggable.
       if (selectedDrawingIdRef.current !== id) return
       const d = drawingsRef.current.find(dd => dd.id === id)
-      if (!d) return
-      // Freeze chart pan/zoom + page scroll while we manipulate the drawing.
-      chartRef.current?.applyOptions({ handleScroll: false, handleScale: false })
-      el.style.touchAction = 'none'
-      try { el.setPointerCapture(e.pointerId) } catch { /* ignore */ }
+      // A locked drawing can be selected and restyled, never moved.
+      if (!d || d.locked || lockAllRef.current) return
+      freeze(e)
       dragRef.current = {
-        id, idx: handle ? handle.idx : -1, moved: false,
+        id, idx: handle ? handle.idx : -1, moved: false, tool: d.tool,
         startX: e.clientX, startY: e.clientY,
         origPts: d.pts.map(p => ({ ...p })),
         origXY: d.pts.map(ptToXY).map(p => p ?? { x: 0, y: 0 }),
@@ -3854,6 +4398,16 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     }
 
     const onMove = (e: PointerEvent) => {
+      const stroke = brushRef.current
+      if (stroke) {
+        const { x, y } = localXY(e)
+        if (Math.hypot(x - stroke.x, y - stroke.y) >= 3) {
+          const p = freeAnchorAt(x, y)
+          if (p) { stroke.pts.push(p); stroke.x = x; stroke.y = y; requestAnimationFrame(redrawOverlay) }
+        }
+        e.preventDefault()
+        return
+      }
       const drag = dragRef.current
       if (!drag) return
       const dx = e.clientX - drag.startX
@@ -3861,14 +4415,21 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       if (!drag.moved && Math.hypot(dx, dy) > 3) drag.moved = true
       let nextPts: DrawPoint[] | null = null
       if (drag.idx === -1) {
-        // Move the whole shape: shift every anchor by the pixel delta.
-        const moved = drag.origXY.map(p => xyToPt(p.x + dx, p.y + dy, false))
+        // Move the whole shape: shift every anchor by the pixel delta. A brush
+        // stroke keeps its exact outline, so its points are not snapped to bars.
+        const free = drag.tool === 'brush'
+        const moved = drag.origXY.map(p => (free ? freeAnchorAt(p.x + dx, p.y + dy) : xyToPt(p.x + dx, p.y + dy, false)))
         if (moved.every(Boolean)) nextPts = moved as DrawPoint[]
       } else {
         const p = xyToPt(drag.origXY[drag.idx].x + dx, drag.origXY[drag.idx].y + dy, true)
         if (p) nextPts = drag.origPts.map((pt, i) => (i === drag.idx ? p : pt))
       }
       if (!nextPts) return
+      // A position's stop shares the target's right edge: only its price is free.
+      if ((drag.tool === 'long' || drag.tool === 'short') && nextPts.length === 3) {
+        const edge = nextPts[1]
+        nextPts = nextPts.map((p, i) => (i === 2 ? { ...p, logical: edge.logical, t: edge.t } : p))
+      }
       const ptsFinal = nextPts
       drawingsRef.current = drawingsRef.current.map(d => (d.id === drag.id ? { ...d, pts: ptsFinal } : d))
       requestAnimationFrame(redrawOverlay)
@@ -3876,31 +4437,53 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     }
 
     const endDrag = (e: PointerEvent) => {
+      const tap = tapRef.current
+      if (tap && tap.id === e.pointerId) {
+        tapRef.current = null
+        const { x, y } = localXY(e)
+        if (e.type === 'pointerup' && Math.hypot(x - tap.x, y - tap.y) <= 5) placeToolRef.current(x, y)
+        return
+      }
+      const stroke = brushRef.current
+      if (stroke) {
+        brushRef.current = null
+        thaw(e)
+        if (stroke.pts.length > 2) {
+          // Long strokes are thinned so a scribble does not fill local storage.
+          const every = Math.ceil(stroke.pts.length / 300)
+          const pts = every > 1 ? stroke.pts.filter((_, i) => i % every === 0 || i === stroke.pts.length - 1) : stroke.pts
+          const look = drawDefaultsRef.current
+          setDrawings(list => [...list, { id: Date.now(), tool: 'brush' as DrawingTool, pts, color: look.color, width: look.width || 2 }])
+        }
+        requestAnimationFrame(redrawOverlay)
+        if (!stayRef.current) setActiveToolRef.current('cursor')
+        return
+      }
       const drag = dragRef.current
       if (!drag) return
       dragRef.current = null
-      // Re-enable EVERY scroll flag: `handleScroll: false` zeroed them all, so a
-      // partial restore would leave mouse pan/wheel dead (chart "frozen" bug).
-      chartRef.current?.applyOptions({
-        handleScroll: { pressedMouseMove: true, mouseWheel: true, horzTouchDrag: true, vertTouchDrag: true },
-        handleScale: true,
-      })
-      el.style.touchAction = 'none'
-      try { el.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
+      thaw(e)
       if (drag.moved) {
-        // Commit the new geometry to React state (persists to localStorage).
-        setDrawings(drawingsRef.current.map(d => ({ ...d, pts: d.pts.map(p => ({ ...p })) })))
+        // Commit the new geometry to React state (persists to localStorage). A
+        // position dragged through its entry changes side.
+        setDrawings(drawingsRef.current.map(d => ({
+          ...d,
+          tool: (d.tool === 'long' || d.tool === 'short') && d.pts.length > 1
+            ? (d.pts[1].price >= d.pts[0].price ? 'long' : 'short') as DrawingTool
+            : d.tool,
+          pts: d.pts.map(p => ({ ...p })),
+        })))
       } else {
         // A tap without movement = open the edit menu, like before.
         const cw = el.clientWidth, ch = el.clientHeight
         const { x, y } = localXY(e)
-        setDrawMenu({ x, y, id: drag.id, flipX: x > cw - 210, flipY: y > ch - 130 })
+        setDrawMenu({ x, y, id: drag.id, flipX: x > cw - 230, flipY: y > ch - 200 })
       }
     }
 
     // Cursor feedback so users see anchors/lines are draggable (selected only).
     const onHover = (e: PointerEvent) => {
-      if (dragRef.current) return
+      if (dragRef.current || brushRef.current) return
       if (activeToolRef.current !== 'cursor') { el.style.cursor = ''; return }
       const { x, y } = localXY(e)
       const selId = selectedDrawingIdRef.current
@@ -3910,21 +4493,45 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
       else el.style.cursor = ''
     }
 
+    // Right click: a drawing opens its own menu, empty space the chart menu.
+    const onContext = (e: MouseEvent) => {
+      const main = mainSeriesRef.current
+      if (!main) return
+      e.preventDefault()
+      const { x, y } = localXY(e)
+      const cw = el.clientWidth, ch = el.clientHeight
+      const id = hitTestDrawings(x, y)
+      if (id != null) {
+        setCtxMenu(null)
+        setSelectedDrawingId(id)
+        setDrawMenu({ x, y, id, flipX: x > cw - 230, flipY: y > ch - 200 })
+        return
+      }
+      setDrawMenu(null)
+      setCtxMenu({ x, y, price: main.coordinateToPrice(y), pt: anchorAt(x, y, false), flipX: x > cw - 240, flipY: y > ch - 330 })
+    }
+
     el.addEventListener('pointerdown', onDown, true)
     window.addEventListener('pointermove', onMove, true)
     window.addEventListener('pointerup', endDrag, true)
     window.addEventListener('pointercancel', endDrag, true)
     el.addEventListener('pointermove', onHover)
+    el.addEventListener('contextmenu', onContext)
     return () => {
       el.removeEventListener('pointerdown', onDown, true)
       window.removeEventListener('pointermove', onMove, true)
       window.removeEventListener('pointerup', endDrag, true)
       window.removeEventListener('pointercancel', endDrag, true)
       el.removeEventListener('pointermove', onHover)
+      el.removeEventListener('contextmenu', onContext)
     }
-  }, [grabHandleAt, hitTestDrawings, ptToXY, xyToPt, redrawOverlay, setDrawings])
+  }, [grabHandleAt, hitTestDrawings, ptToXY, xyToPt, redrawOverlay, setDrawings, freeAnchorAt, anchorAt])
 
   const pctColor = lastPrice ? (lastPrice.changePct >= 0 ? 'text-emerald-400' : 'text-red-400') : 'text-gray-400'
+  const history = historyRef.current
+  const canRedo = history.key === drawingsSymKey && history.redo.length > 0
+  const canUndo = drawings.length > 0 || (history.key === drawingsSymKey && history.undo.length > 0)
+  const toggleHideAll = () => { setHideAll(!hideAll); setSelectedDrawingId(null); setDrawMenu(null) }
   // Macro series: TradingView-style code + name + source in the legend, no "$".
   const isMacro = isMacroSymbol(symbol)
   const macroMeta = isMacro ? ECON_BY_SYMBOL.get(symbol.toUpperCase()) || null : null
@@ -3938,7 +4545,12 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   }
 
   return (
-    <div className={`flex flex-col h-full bg-slate-900/60 border border-white/10 rounded-lg overflow-hidden ${className}`}>
+    <div
+      ref={rootRef}
+      onPointerEnter={() => { activeChartToken = chartToken.current }}
+      onPointerDown={() => { activeChartToken = chartToken.current }}
+      className={`flex flex-col h-full bg-slate-900/60 border border-white/10 rounded-lg overflow-hidden ${className}`}
+    >
       {/* ===== TOP BAR ===== */}
       <div className="flex flex-wrap items-center gap-1.5 px-2 sm:px-3 py-1.5 sm:py-2 bg-slate-800/50 border-b border-white/10">
         {/* Custom left slot (symbol search bar injected by the page) */}
@@ -4043,18 +4655,21 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
           {toolsOpen && (
             <>
               <div className="fixed inset-0 z-20" onClick={() => setToolsOpen(false)} />
-              <div className="fixed left-2 right-2 top-24 sm:absolute sm:left-0 sm:right-auto sm:top-full sm:mt-1 z-30 sm:min-w-[180px] p-1.5 rounded-md border border-white/15 bg-slate-900/95 backdrop-blur shadow-xl">
-                {CHART_TOOLS.map(t => (
-                  <button
-                    key={t.id}
-                    onClick={() => { setActiveTool(t.id); setToolsOpen(false) }}
-                    className={`w-full text-left px-2 py-1 text-[11px] rounded transition-colors ${
-                      activeTool === t.id ? 'bg-amber-600/30 text-amber-200' : 'text-gray-300 hover:bg-white/5 hover:text-white'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
+              <div className="fixed left-2 right-2 top-24 sm:absolute sm:left-0 sm:right-auto sm:top-full sm:mt-1 z-30 sm:w-[310px] max-h-[70vh] overflow-y-auto p-1.5 rounded-md border border-white/15 bg-slate-900/95 backdrop-blur shadow-xl">
+                <div className="grid grid-cols-2 gap-x-1">
+                  {CHART_TOOLS.map(t => (
+                    <button
+                      key={t.id}
+                      onClick={() => { setActiveTool(t.id); setToolsOpen(false) }}
+                      className={`flex items-center gap-1.5 min-w-0 text-left px-2 py-1.5 sm:py-1 text-[11px] rounded transition-colors ${
+                        activeTool === t.id ? 'bg-amber-600/30 text-amber-200' : 'text-gray-300 hover:bg-white/5 hover:text-white'
+                      }`}
+                    >
+                      <ToolIcon name={t.id} className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{t.label}</span>
+                    </button>
+                  ))}
+                </div>
                 <button
                   onClick={() => setMagnet(!magnet)}
                   className="w-full flex items-center justify-between border-t border-white/10 mt-1 pt-1.5 px-2 pb-1 text-[11px] text-gray-300 hover:text-white"
@@ -4063,10 +4678,26 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
                   <span>🧲 Magnet (snap to OHLC)</span>
                   <span className={`px-1.5 rounded text-[9px] font-bold ${magnet ? 'bg-amber-500/25 text-amber-200' : 'bg-white/5 text-gray-500'}`}>{magnet ? 'ON' : 'OFF'}</span>
                 </button>
-                {drawings.length > 0 && (
+                <div className="border-t border-white/10 mt-1 pt-1 grid grid-cols-3 gap-1">
+                  {([
+                    ['Stay in tool', stayInTool, () => setStayInTool(!stayInTool)],
+                    ['Lock all', lockAll, () => setLockAll(!lockAll)],
+                    ['Hide all', hideAll, toggleHideAll],
+                  ] as const).map(([label, isOn, toggle]) => (
+                    <button
+                      key={label}
+                      onClick={toggle}
+                      className={`px-1 py-1 text-[10px] rounded border ${isOn ? 'border-amber-500/40 bg-amber-500/20 text-amber-200' : 'border-transparent bg-white/5 text-gray-300 hover:bg-white/10'}`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {(canUndo || canRedo) && (
                   <div className="border-t border-white/10 mt-1 pt-1 flex gap-1">
-                    <button onClick={() => { undoDrawing(); setToolsOpen(false) }} className="flex-1 px-2 py-1 text-[10px] rounded bg-white/5 hover:bg-white/10 text-gray-300">↶ Undo</button>
-                    <button onClick={() => { clearDrawings(); setToolsOpen(false) }} className="flex-1 px-2 py-1 text-[10px] rounded bg-white/5 hover:bg-rose-500/20 text-rose-300">Clear</button>
+                    <button onClick={undoDrawing} disabled={!canUndo} className="flex-1 px-2 py-1 text-[10px] rounded bg-white/5 hover:bg-white/10 text-gray-300 disabled:opacity-40">↶ Undo</button>
+                    <button onClick={redoDrawing} disabled={!canRedo} className="flex-1 px-2 py-1 text-[10px] rounded bg-white/5 hover:bg-white/10 text-gray-300 disabled:opacity-40">↷ Redo</button>
+                    <button onClick={() => { clearDrawings(); setToolsOpen(false) }} disabled={drawings.length === 0} className="flex-1 px-2 py-1 text-[10px] rounded bg-white/5 hover:bg-rose-500/20 text-rose-300 disabled:opacity-40">Clear</button>
                   </div>
                 )}
                 {currentAlerts.length > 0 && (
@@ -4392,7 +5023,7 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
 
       {/* ===== CROSSHAIR TOOLTIP (always rendered, fixed height to prevent layout shift) ===== */}
       <div
-        className="flex items-center gap-4 px-3 text-[10px] bg-slate-800/20 border-b border-white/5 tabular-nums"
+        className="flex items-center gap-2.5 sm:gap-4 px-3 text-[10px] bg-slate-800/20 border-b border-white/5 tabular-nums whitespace-nowrap overflow-hidden"
         style={{ height: 22, visibility: crosshairData ? 'visible' : 'hidden' }}
       >
         {crosshairData && (
@@ -4402,12 +5033,36 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
             <span className="text-gray-400">H <span className="text-emerald-400">{crosshairData.h.toFixed(2)}</span></span>
             <span className="text-gray-400">L <span className="text-red-400">{crosshairData.l.toFixed(2)}</span></span>
             <span className="text-gray-400">C <span className={crosshairData.c >= crosshairData.o ? 'text-emerald-400' : 'text-red-400'}>{crosshairData.c.toFixed(2)}</span></span>
+            {crosshairData.chg != null && crosshairData.chgPct != null && (
+              <span className={crosshairData.chg >= 0 ? 'text-emerald-400' : 'text-red-400'}>
+                {crosshairData.chg >= 0 ? '+' : ''}{crosshairData.chg.toFixed(2)} ({crosshairData.chgPct >= 0 ? '+' : ''}{crosshairData.chgPct.toFixed(2)}%)
+              </span>
+            )}
+            {crosshairData.v > 0 && (
+              <span className="hidden sm:inline text-gray-400">Vol <span className="text-white">{fmtVolume(crosshairData.v)}</span></span>
+            )}
           </>
         )}
       </div>
 
-      {/* ===== CHART AREA ===== */}
-      <div style={{ position: 'relative' }} className="group flex-1 min-h-0 [&_a[href*='tradingview']]:!hidden">
+      {/* ===== CHART AREA: drawing rail + chart ===== */}
+      <div className="flex flex-1 min-h-0">
+      {rootTier >= 1 && (
+        <ChartToolRail
+          activeTool={activeTool}
+          onSelect={setActiveTool}
+          magnet={magnet} onMagnet={() => setMagnet(!magnet)}
+          stay={stayInTool} onStay={() => setStayInTool(!stayInTool)}
+          locked={lockAll} onLock={() => setLockAll(!lockAll)}
+          hidden={hideAll} onHide={toggleHideAll}
+          onClear={clearDrawings}
+          canUndo={canUndo} canRedo={canRedo} onUndo={undoDrawing} onRedo={redoDrawing}
+          objects={railObjects}
+          selectedId={selectedDrawingId}
+          onObject={onRailObject}
+        />
+      )}
+      <div style={{ position: 'relative' }} className="group flex-1 min-w-0 min-h-0 [&_a[href*='tradingview']]:!hidden">
         {loading && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-900/70">
             <div className="flex items-center gap-2 text-sm text-gray-400">
@@ -4499,12 +5154,21 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
         )}
         {activeTool !== 'cursor' && activeTool !== 'crosshair' && activeTool !== 'alert' && (
           <div className="absolute top-14 left-2 z-10 flex items-center gap-2 px-2 py-1 rounded bg-slate-900/90 border border-blue-500/40 text-[10px] text-blue-200">
-            <span className="font-semibold uppercase tracking-wider">{activeTool}</span>
-            <span className="text-gray-400">click {TOOL_STEPS[activeTool] - pendingPts.length} more</span>
+            <span className="font-semibold uppercase tracking-wider">{TOOL_META[activeTool].label}</span>
+            <span className="text-gray-400">{toolHint(activeTool, pendingPts.length)}</span>
             <button onClick={() => { setPendingPts([]); setActiveTool('cursor') }} className="text-gray-400 hover:text-white">✕</button>
           </div>
         )}
-        {drawings.length > 0 && (
+        {drawings.length > 0 && hideAll && (
+          <button
+            onClick={toggleHideAll}
+            className="absolute top-2 right-2 z-10 px-2 py-1 text-[10px] rounded bg-slate-900/90 border border-blue-400/40 text-blue-200 hover:text-white"
+            title="Show the drawings again"
+          >
+            {drawings.length} {drawings.length === 1 ? 'drawing' : 'drawings'} hidden · show
+          </button>
+        )}
+        {drawings.length > 0 && !hideAll && rootTier < 1 && (
           <div className="absolute top-2 right-2 z-10 flex gap-1">
             <button onClick={undoDrawing} className="px-2 py-1 text-[10px] rounded bg-slate-900/90 border border-white/15 text-gray-300 hover:text-white" title="Undo last drawing">↶ Undo</button>
             <button onClick={clearDrawings} className="px-2 py-1 text-[10px] rounded bg-slate-900/90 border border-red-400/40 text-red-300 hover:text-red-200" title="Clear all drawings">Clear</button>
@@ -4547,10 +5211,13 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
           </div>
         )}
 
-        {/* Selected-drawing edit menu (TradingView-style): color, thickness, delete */}
+        {/* Selected-drawing edit menu: colour, thickness, line style, lock, duplicate, delete */}
         {drawMenu && (() => {
           const sel = drawings.find(d => d.id === drawMenu.id)
           if (!sel) return null
+          const chip = 'px-1.5 py-1 rounded border text-[10px]'
+          const chipOn = 'border-blue-400 bg-blue-500/20 text-white'
+          const chipOff = 'border-white/15 text-gray-300 hover:bg-white/10'
           return (
             <div
               className="absolute z-30 rounded-lg bg-slate-900/95 border border-white/15 shadow-xl p-2 backdrop-blur"
@@ -4560,9 +5227,10 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
                 transform: `translate(${drawMenu.flipX ? '-100%' : '8px'}, ${drawMenu.flipY ? '-100%' : '8px'})`,
               }}
               onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
             >
               <div className="flex items-center justify-between gap-2 mb-1.5">
-                <span className="text-[10px] uppercase tracking-wider text-gray-400">{sel.tool.replace('-', ' ')}</span>
+                <span className="text-[10px] uppercase tracking-wider text-gray-400">{TOOL_META[sel.tool]?.label || sel.tool}</span>
                 <button onClick={() => { setDrawMenu(null); setSelectedDrawingId(null) }} className="text-gray-400 hover:text-white text-[11px] leading-none">✕</button>
               </div>
               <div className="flex items-center gap-1 mb-2">
@@ -4576,17 +5244,19 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
                   />
                 ))}
               </div>
-              {sel.tool === 'text' && (
+              {(sel.tool === 'text' || sel.tool === 'callout') && (
                 <button
                   onClick={() => {
-                    const xy = ptToXY(sel.pts[0])
+                    // The editor opens where the note's label sits.
+                    const anchor = sel.pts[sel.pts.length - 1]
+                    const xy = ptToXY(anchor)
                     const cw = chartContainerRef.current?.clientWidth ?? 0
                     const chH = chartContainerRef.current?.clientHeight ?? 0
                     setTextDraftVal(sel.text || '')
                     setTextDraft({
                       x: Math.max(4, Math.min(xy?.x ?? drawMenu.x, cw - 220)),
                       y: Math.max(4, Math.min(xy?.y ?? drawMenu.y, chH - 40)),
-                      pt: sel.pts[0],
+                      pt: anchor,
                       editId: sel.id,
                     })
                     setDrawMenu(null)
@@ -4597,19 +5267,42 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
                   ✏ Edit text
                 </button>
               )}
-              <div className="flex items-center gap-2">
-                <div className="flex items-center gap-1">
-                  {DRAW_WIDTHS.map(w => (
-                    <button
-                      key={w}
-                      onClick={() => updateSelectedWidth(w)}
-                      className={`px-1.5 py-1 rounded border text-[10px] ${(sel.width || 1.5) === w ? 'border-blue-400 bg-blue-500/20 text-white' : 'border-white/15 text-gray-300 hover:bg-white/10'}`}
-                      title={`Thickness ${w}`}
-                    >
-                      <span className="block bg-current rounded-full" style={{ width: 14, height: w }} />
-                    </button>
-                  ))}
-                </div>
+              <div className="flex items-center gap-1 mb-2">
+                {DRAW_WIDTHS.map(w => (
+                  <button
+                    key={w}
+                    onClick={() => updateSelectedWidth(w)}
+                    className={`${chip} ${(sel.width || 1.5) === w ? chipOn : chipOff}`}
+                    title={`Thickness ${w}`}
+                  >
+                    <span className="block bg-current rounded-full" style={{ width: 14, height: w }} />
+                  </button>
+                ))}
+                <span className="w-px h-4 bg-white/10 mx-0.5" />
+                {(['solid', 'dashed', 'dotted'] as const).map(st => (
+                  <button
+                    key={st}
+                    onClick={() => patchDrawing(sel.id, { style: st })}
+                    className={`${chip} ${(sel.style || 'solid') === st ? chipOn : chipOff}`}
+                    title={`${st[0].toUpperCase()}${st.slice(1)} line`}
+                  >
+                    <svg width="16" height="6" viewBox="0 0 16 6" aria-hidden="true">
+                      <line x1="0" y1="3" x2="16" y2="3" stroke="currentColor" strokeWidth="1.6" strokeDasharray={st === 'dashed' ? '5 3' : st === 'dotted' ? '1.5 3' : undefined} />
+                    </svg>
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => patchDrawing(sel.id, { locked: !sel.locked })}
+                  className={`${chip} ${sel.locked ? chipOn : chipOff}`}
+                  title={sel.locked ? 'Unlock: allow moving' : 'Lock in place'}
+                >
+                  <ToolIcon name={sel.locked ? 'lock' : 'unlock'} className="w-3.5 h-3.5" />
+                </button>
+                <button onClick={() => cloneDrawing(sel)} className={`${chip} ${chipOff}`} title="Duplicate (Ctrl+C, Ctrl+V)">
+                  <ToolIcon name="copy" className="w-3.5 h-3.5" />
+                </button>
                 <button
                   onClick={deleteSelected}
                   className="ml-auto px-2 py-1 rounded text-[10px] bg-red-500/15 border border-red-400/40 text-red-300 hover:bg-red-500/25"
@@ -4619,6 +5312,82 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
                 </button>
               </div>
             </div>
+          )
+        })()}
+
+        {/* Right-click menu on empty chart space */}
+        {ctxMenu && (() => {
+          const price = ctxMenu.price
+          const label = price != null ? fmtDrawPrice(price) : ''
+          const item = 'w-full flex items-center justify-between gap-3 px-2 py-1.5 rounded text-left hover:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent'
+          const hintCls = 'text-[9px] text-gray-500 tabular-nums'
+          const close = () => setCtxMenu(null)
+          const tick = (isOn: boolean) => <span className={isOn ? 'text-blue-300' : 'text-transparent'}>✓</span>
+          const pasted = drawingClipboard
+          return (
+            <>
+              <div className="fixed inset-0 z-20" onClick={close} onContextMenu={(e) => { e.preventDefault(); close() }} />
+              <div
+                className="absolute z-30 w-56 rounded-lg bg-slate-900/95 border border-white/15 shadow-xl p-1 backdrop-blur text-[11px] text-gray-200"
+                style={{
+                  left: ctxMenu.x,
+                  top: ctxMenu.y,
+                  transform: `translate(${ctxMenu.flipX ? '-100%' : '4px'}, ${ctxMenu.flipY ? '-100%' : '4px'})`,
+                }}
+                onContextMenu={(e) => e.preventDefault()}
+              >
+                <button className={item} onClick={() => { resetChartView(); autoFitPrice(); close() }}>
+                  <span>Reset chart view</span><span className={hintCls}>Alt+R</span>
+                </button>
+                {price != null && (
+                  <>
+                    <button className={item} onClick={() => { addAlert(Math.round(price * 100) / 100); close() }}>
+                      <span>Add alert at {label}</span>
+                    </button>
+                    {ctxMenu.pt && (
+                      <button
+                        className={item}
+                        onClick={() => {
+                          const pt = ctxMenu.pt
+                          if (pt) setDrawings(list => [...list, { id: Date.now(), tool: 'horizontal' as DrawingTool, pts: [pt], color: drawDefaults.color }])
+                          close()
+                        }}
+                      >
+                        <span>Horizontal line at {label}</span>
+                      </button>
+                    )}
+                    <button className={item} onClick={() => { void navigator.clipboard?.writeText(label.replace(/,/g, '')); close() }}>
+                      <span>Copy price {label}</span>
+                    </button>
+                  </>
+                )}
+                {pasted && (
+                  <button className={item} onClick={() => { cloneDrawing(pasted); close() }}>
+                    <span>Paste drawing</span><span className={hintCls}>Ctrl+V</span>
+                  </button>
+                )}
+                <div className="my-1 border-t border-white/10" />
+                <button className={item} onClick={() => { setScaleMode(scaleMode === 'percent' ? 'normal' : 'percent'); close() }}>
+                  <span>{tick(scaleMode === 'percent')} Percent scale</span><span className={hintCls}>Alt+P</span>
+                </button>
+                <button className={item} onClick={() => { setScaleMode(scaleMode === 'log' ? 'normal' : 'log'); close() }}>
+                  <span>{tick(scaleMode === 'log')} Logarithmic scale</span><span className={hintCls}>Alt+L</span>
+                </button>
+                <button className={item} onClick={() => { setScaleInvert(!scaleInvert); close() }}>
+                  <span>{tick(scaleInvert)} Invert scale</span><span className={hintCls}>Alt+I</span>
+                </button>
+                <div className="my-1 border-t border-white/10" />
+                <button className={item} onClick={() => { setLockAll(!lockAll); close() }}>
+                  <span>{tick(lockAll)} Lock all drawings</span>
+                </button>
+                <button className={item} onClick={() => { toggleHideAll(); close() }}>
+                  <span>{tick(hideAll)} Hide all drawings</span>
+                </button>
+                <button className={`${item} text-rose-300`} disabled={drawings.length === 0} onClick={() => { clearDrawings(); close() }}>
+                  <span>Remove all drawings{drawings.length ? ` (${drawings.length})` : ''}</span>
+                </button>
+              </div>
+            </>
           )
         })()}
 
@@ -4641,14 +5410,99 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
           </button>
         </div>
       </div>
+      </div>
 
-      {/* ===== BOTTOM STATUS BAR ===== */}
-      <div className="flex items-center justify-between px-3 py-1.5 bg-slate-800/30 border-t border-white/10 text-[10px] text-gray-500">
-        <span>{macroMeta ? `${macroMeta.code} · ${macroMeta.source} · ${isMacro ? 'macro' : currentRange.interval}` : `${symbol} · ${currentRange.interval}`}</span>
-        <span className="flex items-center gap-1.5 select-none">
-          <img src="/logo-econopulse-wave.svg" alt="" width={14} height={14} className="shrink-0" />
-          <span className="font-extrabold tracking-wide bg-gradient-to-r from-cyan-300 via-sky-500 to-blue-600 bg-clip-text text-transparent">ECONOPULSE.AI</span>
-        </span>
+      {/* ===== BOTTOM BAR: quick ranges · go to date · clock · price-axis modes ===== */}
+      <div className="relative flex items-center gap-2 px-2 sm:px-3 py-1 bg-slate-800/30 border-t border-white/10 text-[10px] text-gray-500">
+        {bottomSlot}
+        {rootTier >= 3 && (
+          <div className="flex items-center gap-0.5 shrink-0">
+            {QUICK_RANGES.map(k => (
+              <button
+                key={k}
+                onClick={() => setRangeKey(k)}
+                className={`px-1.5 py-0.5 rounded font-semibold transition-colors ${rangeKey === k ? 'bg-blue-500/20 text-blue-200' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
+              >
+                {k}
+              </button>
+            ))}
+          </div>
+        )}
+        {rootTier >= 1 && (
+          <div className="relative shrink-0">
+            <button
+              onClick={() => { setGotoMsg(''); setGotoOpen(o => !o) }}
+              className={`flex items-center justify-center w-6 h-5 rounded transition-colors ${gotoOpen ? 'bg-blue-500/20 text-blue-200' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
+              title="Go to date (Alt+G)"
+              aria-label="Go to date"
+            >
+              <ToolIcon name="calendar" className="w-3.5 h-3.5" />
+            </button>
+            {gotoOpen && (
+              <>
+                <div className="fixed inset-0 z-20" onClick={() => setGotoOpen(false)} />
+                <form
+                  className="absolute bottom-full left-0 mb-1.5 z-30 w-60 p-2 rounded-md border border-white/15 bg-slate-900/95 shadow-xl backdrop-blur"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const msg = goToDate(gotoVal)
+                    setGotoMsg(msg)
+                    if (!msg) setGotoOpen(false)
+                  }}
+                >
+                  <div className="text-[9px] uppercase tracking-wider text-gray-500 mb-1">Go to date</div>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="date"
+                      autoFocus
+                      value={gotoVal}
+                      onChange={(e) => setGotoVal(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Escape') setGotoOpen(false) }}
+                      className="flex-1 min-w-0 px-2 py-1 rounded bg-white/5 border border-white/10 text-[11px] text-white outline-none focus:border-blue-400/60 [color-scheme:dark]"
+                    />
+                    <button type="submit" className="px-2 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold">Go</button>
+                  </div>
+                  {gotoMsg && <p className="mt-1.5 text-[10px] leading-snug text-amber-300">{gotoMsg}</p>}
+                </form>
+              </>
+            )}
+          </div>
+        )}
+        <span className="truncate min-w-0">{macroMeta ? `${macroMeta.code} · ${macroMeta.source} · ${isMacro ? 'macro' : currentRange.interval}` : `${symbol} · ${currentRange.interval}`}</span>
+        <div className="ml-auto flex items-center gap-2 shrink-0">
+          {rootTier >= 2 && (
+            <ChartClock lastBarTime={bars.length ? bars[bars.length - 1].time : null} intervalSec={INTERVAL_SECONDS[currentRange.interval] || 0} />
+          )}
+          <div className="flex items-center rounded border border-white/10 overflow-hidden">
+            <button
+              onClick={() => setScaleMode(scaleMode === 'percent' ? 'normal' : 'percent')}
+              className={`px-1.5 py-0.5 font-semibold transition-colors ${scaleMode === 'percent' ? 'bg-blue-500/25 text-blue-200' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
+              title="Percent scale: change from the first visible bar (Alt+P)"
+              aria-pressed={scaleMode === 'percent'}
+            >
+              %
+            </button>
+            <button
+              onClick={() => setScaleMode(scaleMode === 'log' ? 'normal' : 'log')}
+              className={`px-1.5 py-0.5 font-semibold border-l border-white/10 transition-colors ${scaleMode === 'log' ? 'bg-blue-500/25 text-blue-200' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
+              title="Logarithmic scale (Alt+L)"
+              aria-pressed={scaleMode === 'log'}
+            >
+              log
+            </button>
+            <button
+              onClick={autoFitPrice}
+              className="px-1.5 py-0.5 font-semibold border-l border-white/10 text-gray-400 hover:text-white hover:bg-white/5 transition-colors"
+              title="Fit the price axis to the visible bars"
+            >
+              auto
+            </button>
+          </div>
+          <span className="flex items-center gap-1.5 select-none">
+            <img src="/logo-econopulse-wave.svg" alt="" width={14} height={14} className="shrink-0" />
+            <span className="font-extrabold tracking-wide bg-gradient-to-r from-cyan-300 via-sky-500 to-blue-600 bg-clip-text text-transparent">ECONOPULSE.AI</span>
+          </span>
+        </div>
       </div>
     </div>
   )

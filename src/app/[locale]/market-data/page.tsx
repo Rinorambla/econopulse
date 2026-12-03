@@ -1762,6 +1762,18 @@ export default function MarketDataPage() {
           </div>
   )
 
+  // Fullscreen toggle (whole terminal), shown at the start of the chart's bottom bar.
+  const fullscreenSlot = (
+    <button
+      onClick={toggleFullscreen}
+      className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-white/10 bg-white/5 hover:bg-white/10 text-[10px] font-semibold text-gray-200 shrink-0"
+      title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen chart'}
+    >
+      {isFullscreen ? <Minimize2 className="w-3.5 h-3.5 text-blue-300" /> : <Maximize2 className="w-3.5 h-3.5 text-blue-300" />}
+      <span className="hidden sm:inline">{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
+    </button>
+  )
+
   return (
     <div
       ref={containerRef}
@@ -1781,6 +1793,7 @@ export default function MarketDataPage() {
               className="shadow-xl shadow-black/40"
               leftSlot={searchSlot}
               rightSlot={actionsSlot}
+              bottomSlot={fullscreenSlot}
               onChartApi={(api) => { chartApiRef.current = api }}
             />
           </div>
@@ -1796,21 +1809,12 @@ export default function MarketDataPage() {
                   className="shadow-lg shadow-black/40 h-full"
                   leftSlot={<GridSymbolBox value={gs} onSubmit={(s) => setGridSymbols((prev) => prev.map((x, j) => (j === i ? s : x)))} />}
                   rightSlot={i === 0 ? actionsSlot : undefined}
+                  bottomSlot={i === 0 ? fullscreenSlot : undefined}
                 />
               </div>
             ))}
           </div>
         )}
-
-        {/* Fullscreen toggle: expand the whole terminal to the entire screen */}
-        <button
-          onClick={toggleFullscreen}
-          className="absolute left-3 bottom-3 z-30 flex items-center gap-1.5 px-3 py-2 rounded-lg border border-white/10 bg-slate-900/85 hover:bg-white/10 text-xs font-semibold text-gray-200 shadow-lg backdrop-blur"
-          title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen chart'}
-        >
-          {isFullscreen ? <Minimize2 className="w-4 h-4 text-blue-300" /> : <Maximize2 className="w-4 h-4 text-blue-300" />}
-          <span className="hidden sm:inline">{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
-        </button>
 
         {/* EconoPulse Copilot — AI assistant grounded on the active chart */}
         <MarketCopilot symbol={layoutMode === 'single' ? symbol : (gridSymbols[0] || symbol)} />

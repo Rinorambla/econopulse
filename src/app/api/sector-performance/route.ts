@@ -55,7 +55,10 @@ export async function GET(request: Request) {
     // We will derive the "current" close from the latest daily bar to keep it consistent with historical closes.
     const sectorData = await getTiingoMarketData(symbols);
     
-    if (!sectorData || sectorData.length === 0) {
+    // A partial answer (some sector ETFs missing) is treated like no answer: one
+    // consistent source for all sectors beats a mix with holes in it.
+    const missingSymbols = symbols.filter(sym => !sectorData?.some(item => item.symbol === sym));
+    if (!sectorData || sectorData.length === 0 || missingSymbols.length > 0) {
       console.warn('⚠️ Tiingo returned no data (missing key or upstream issue). Falling back to Yahoo.');
       const fallback = await buildYahooFallback(symbols, focusPeriod);
       if (fallback) {
@@ -64,6 +67,9 @@ export async function GET(request: Request) {
         applyRateLimitHeaders(res, rl);
         return res;
       }
+    }
+
+    if (!sectorData || sectorData.length === 0) {
       // Last resort: serve stale cache if we have one (rather than failing the UI)
       if (CACHE.data) {
         console.warn('⚠️ Serving stale sector cache after upstream failure');
@@ -154,22 +160,8 @@ export async function GET(request: Request) {
       const currentData = sectorData.find(item => item.symbol === symbol);
       const historicalData = historicalResults.find(item => item.symbol === symbol)?.historical;
       
-      if (!currentData) {
-        return {
-          name: sectorName,
-          symbol,
-          performance: 0,
-          price: 0,
-          change: 0,
-          volume: 0,
-          status: 'neutral' as const,
-          daily: 0,
-          weekly: 0,
-          monthly: 0,
-          quarterly: 0,
-          yearly: 0
-        };
-      }
+      // No quote from either source: leave the sector out rather than report 0%.
+      if (!currentData) return null;
 
       const hasData = 'data' in currentData && (currentData as any).data;
       const historicalSorted = sortHistoricalAsc(Array.isArray(historicalData) ? historicalData : null);
@@ -341,7 +333,7 @@ export async function GET(request: Request) {
 
       // Return all periods regardless of focus (frontend will select which to display)
       return perf;
-    });
+    }).filter((s): s is NonNullable<typeof s> => s !== null);
 
     // Sort by daily performance
     sectorPerformance.sort((a, b) => b.daily - a.daily);

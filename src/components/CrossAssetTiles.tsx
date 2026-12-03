@@ -63,7 +63,7 @@ export default function CrossAssetTiles() {
     () => Array.from(new Set(Object.values(assets).flat().map(a => a.symbol.toUpperCase()))),
     [assets],
   );
-  const matrix = usePerfMatrix(symbols);
+  const { matrix, settled } = usePerfMatrix(symbols);
 
   const groups = useMemo<HeatGroup[]>(() => CATEGORIES.map(c => ({
     key: c.key,
@@ -79,5 +79,7 @@ export default function CrossAssetTiles() {
     })),
   })), [assets, matrix]);
 
-  return <MarketHeatmap groups={groups} loading={loading} error={err} columnsClass="columns-1 md:columns-2 xl:columns-4" />;
+  // Tiles wait for both feeds (quotes and history) so none appears half-filled.
+  const pending = (loading && !symbols.length) || (symbols.length > 0 && !settled);
+  return <MarketHeatmap groups={groups} loading={pending} error={err} columnsClass="columns-1 md:columns-2 xl:columns-4" />;
 }

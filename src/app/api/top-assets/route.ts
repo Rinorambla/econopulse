@@ -108,11 +108,27 @@ export async function GET(req: NextRequest) {
     const allSyms = [...COMPANIES.map(c => c.sym), ...HARD_ASSETS.map(h => h.sym)];
     const quotes = await fetchQuotes(allSyms);
 
+    // Listings quoted in another currency (e.g. Saudi Aramco in riyals) are
+    // converted to US dollars; without a rate they are left out of the ranking.
+    const foreign = Array.from(new Set(
+      COMPANIES.map(c => String(quotes.get(c.sym.toUpperCase())?.currency || 'USD').toUpperCase()).filter(cur => cur !== 'USD'),
+    ));
+    const fx = new Map<string, number>([['USD', 1]]);
+    if (foreign.length) {
+      const fxQuotes = await fetchQuotes(foreign.map(cur => `${cur}=X`)); // units of currency per dollar
+      for (const cur of foreign) {
+        const perUsd = Number(fxQuotes.get(`${cur}=X`)?.regularMarketPrice);
+        if (perUsd > 0) fx.set(cur, 1 / perUsd);
+      }
+    }
+
     const rows: Omit<AssetRow, 'rank' | 'spark'>[] = [];
     for (const c of COMPANIES) {
       const q = quotes.get(c.sym.toUpperCase());
-      const mcap = Number(q?.marketCap);
-      const price = Number(q?.regularMarketPrice);
+      const toUsd = fx.get(String(q?.currency || 'USD').toUpperCase());
+      if (!toUsd) continue;
+      const mcap = Number(q?.marketCap) * toUsd;
+      const price = Number(q?.regularMarketPrice) * toUsd;
       if (!mcap || !price) continue;
       rows.push({
         symbol: c.sym, name: q?.shortName || q?.longName || c.sym,

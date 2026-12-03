@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 // Shared heat-map board for market panels (indices, futures, cross-asset).
 // Every instrument is a tile coloured by its change over the selected horizon;
@@ -57,10 +57,18 @@ export function horizonsToPerf(h: PerfHorizonsLite | undefined, d1?: number | nu
   };
 }
 
-/** Multi-horizon performance for a list of symbols, refreshed every five minutes. */
-export function usePerfMatrix(symbols: string[]): Record<string, PerfHorizonsLite> {
+/** A row is shown only when every horizon has a figure — no placeholder cells. */
+export const isCompleteRow = (row: HeatRow): boolean =>
+  HEAT_TFS.every((h) => { const v = row.perf[h]; return v != null && isFinite(v); });
+
+/**
+ * Multi-horizon performance for a list of symbols, refreshed every five minutes.
+ * `settled` turns true once the first request has come back (with or without data).
+ */
+export function usePerfMatrix(symbols: string[]): { matrix: Record<string, PerfHorizonsLite>; settled: boolean } {
   const key = symbols.join(',');
   const [matrix, setMatrix] = useState<Record<string, PerfHorizonsLite>>({});
+  const [settled, setSettled] = useState(false);
   useEffect(() => {
     if (!key) return;
     let alive = true;
@@ -77,12 +85,13 @@ export function usePerfMatrix(symbols: string[]): Record<string, PerfHorizonsLit
       const out: Record<string, PerfHorizonsLite> = {};
       for (const p of parts) if (p?.data) Object.assign(out, p.data);
       if (Object.keys(out).length) setMatrix((prev) => ({ ...prev, ...out }));
+      setSettled(true);
     };
     load();
     const id = setInterval(() => { if (!document.hidden) load(); }, 5 * 60 * 1000);
     return () => { alive = false; clearInterval(id); };
   }, [key]);
-  return matrix;
+  return { matrix, settled };
 }
 
 // Move (in %) at which an equity tile reaches full colour, per horizon.
@@ -181,7 +190,7 @@ function GroupHeader({ group, tf }: { group: HeatGroup; tf: HeatTF }) {
 
 function MatrixTable({ group, tf, onFocus }: { group: HeatGroup; tf: HeatTF; onFocus: (f: Focus) => void }) {
   return (
-    <table className="w-full border-separate border-spacing-px text-[10px]">
+    <table className="w-full min-w-[500px] border-separate border-spacing-px text-[10px]">
       <thead>
         <tr className="text-[9px] text-gray-500 uppercase">
           <th className="text-left font-semibold px-1 py-0.5">Instrument</th>
@@ -220,7 +229,7 @@ function MatrixTable({ group, tf, onFocus }: { group: HeatGroup; tf: HeatTF; onF
   );
 }
 
-export default function MarketHeatmap({ groups, loading, error, columnsClass = 'columns-1 md:columns-2 xl:columns-3' }: {
+export default function MarketHeatmap({ groups: allGroups, loading, error, columnsClass = 'columns-1 md:columns-2 xl:columns-3' }: {
   groups: HeatGroup[];
   loading?: boolean;
   error?: string | null;
@@ -230,6 +239,14 @@ export default function MarketHeatmap({ groups, loading, error, columnsClass = '
   const [tf, setTf] = useState<HeatTF>('1D');
   const [view, setView] = useState<'tiles' | 'matrix'>('tiles');
   const [focus, setFocus] = useState<Focus | null>(null);
+  // Instruments with a gap in their data are left out rather than shown with
+  // placeholder cells; a group with nothing to show is dropped once loading ends.
+  const groups = useMemo(
+    () => allGroups
+      .map((g) => ({ ...g, rows: g.rows.filter(isCompleteRow) }))
+      .filter((g) => g.rows.length > 0 || loading),
+    [allGroups, loading],
+  );
   const sat = SATURATION[tf];
   // Re-resolve the focused row so its numbers stay live while data refreshes.
   const live = focus
@@ -297,7 +314,7 @@ export default function MarketHeatmap({ groups, loading, error, columnsClass = '
       </div>
 
       {/* Readout: full detail of the tile under the pointer */}
-      <div className="mb-2 h-6 px-2 flex items-center gap-x-3 overflow-hidden rounded bg-white/[0.03] border border-[#1e293b] text-[10px] whitespace-nowrap">
+      <div className="mb-2 min-h-6 px-2 py-1 sm:py-0 flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-0.5 overflow-hidden rounded bg-white/[0.03] border border-[#1e293b] text-[10px] whitespace-nowrap">
         {live ? (
           <>
             <span className="font-semibold text-white">{live.row.flag} {live.row.name}</span>
@@ -310,11 +327,13 @@ export default function MarketHeatmap({ groups, loading, error, columnsClass = '
             ))}
           </>
         ) : (
-          <span className="text-gray-600">Point at a tile to read every horizon for that market.</span>
+          <span className="text-gray-600 whitespace-normal">Tap or point at a tile to read every horizon for that market.</span>
         )}
       </div>
 
-      {view === 'tiles' ? (
+      {!groups.length ? (
+        <div className="py-8 text-center text-[11px] text-gray-500">Market data unavailable right now — retrying automatically.</div>
+      ) : view === 'tiles' ? (
         <div className={`${columnsClass} gap-3`}>
           {groups.map((group) => (
             <div key={group.key} className="break-inside-avoid mb-3">
@@ -325,9 +344,7 @@ export default function MarketHeatmap({ groups, loading, error, columnsClass = '
                 </div>
               ) : (
                 <div className="grid gap-1 grid-cols-[repeat(auto-fill,minmax(84px,1fr))]">
-                  {loading
-                    ? Array.from({ length: 4 }).map((_, i) => <div key={i} className="h-[58px] rounded-md bg-slate-800/50 animate-pulse" />)
-                    : <div className="col-span-full text-[10px] text-gray-500 italic py-2">Data unavailable</div>}
+                  {Array.from({ length: 4 }).map((_, i) => <div key={i} className="h-[58px] rounded-md bg-slate-800/50 animate-pulse" />)}
                 </div>
               )}
             </div>
@@ -338,7 +355,9 @@ export default function MarketHeatmap({ groups, loading, error, columnsClass = '
           {groups.filter((g) => g.rows.length).map((group) => (
             <div key={group.key} className="break-inside-avoid mb-3">
               <GroupHeader group={group} tf={tf} />
-              <MatrixTable group={group} tf={tf} onFocus={setFocus} />
+              <div className="overflow-x-auto">
+                <MatrixTable group={group} tf={tf} onFocus={setFocus} />
+              </div>
             </div>
           ))}
         </div>

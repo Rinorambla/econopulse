@@ -16,7 +16,8 @@ interface IndexMeta {
   short: string;
   name: string;
   flag: string;
-  fallback?: string;
+  /** Used when the index itself has no complete data; shown under its own name. */
+  fallback?: { symbol: string; short: string; name: string };
 }
 
 interface RegionGroup {
@@ -59,10 +60,11 @@ const REGIONS: RegionGroup[] = [
     label: 'Americas',
     icon: '🌎',
     items: [
-      { symbol: '^GSPTSE', short: 'TSX',    name: 'S&P/TSX (Canada)', flag: '🇨🇦' },
-      { symbol: '^BVSP',   short: 'IBOV',   name: 'Bovespa (Brazil)', flag: '🇧🇷' },
-      { symbol: '^MXX',    short: 'IPC',    name: 'IPC (Mexico)',     flag: '🇲🇽' },
-      { symbol: '^MERV',   short: 'MERVAL', name: 'Merval (Argentina)', flag: '🇦🇷' },
+      { symbol: '^GSPTSE', short: 'TSX',  name: 'S&P/TSX (Canada)', flag: '🇨🇦' },
+      { symbol: '^BVSP',   short: 'IBOV', name: 'Bovespa (Brazil)', flag: '🇧🇷' },
+      { symbol: '^MXX',    short: 'IPC',  name: 'IPC (Mexico)',     flag: '🇲🇽' },
+      { symbol: 'ARGT',    short: 'ARGT', name: 'Argentina (ETF)',  flag: '🇦🇷' },
+      { symbol: 'ECH',     short: 'ECH',  name: 'Chile (ETF)',      flag: '🇨🇱' },
     ],
   },
   {
@@ -73,7 +75,7 @@ const REGIONS: RegionGroup[] = [
       { symbol: '^FTSE',      short: 'FTSE', name: 'FTSE 100',      flag: '🇬🇧' },
       { symbol: '^GDAXI',     short: 'DAX',  name: 'DAX 40',        flag: '🇩🇪' },
       { symbol: '^FCHI',      short: 'CAC',  name: 'CAC 40',        flag: '🇫🇷' },
-      { symbol: 'FTSEMIB.MI', short: 'MIB',  name: 'FTSE MIB',      flag: '🇮🇹', fallback: 'EWI' },
+      { symbol: 'FTSEMIB.MI', short: 'MIB',  name: 'FTSE MIB',      flag: '🇮🇹', fallback: { symbol: 'EWI', short: 'EWI', name: 'Italy (ETF)' } },
       { symbol: '^STOXX50E',  short: 'SX5E', name: 'Euro Stoxx 50', flag: '🇪🇺' },
       { symbol: '^IBEX',      short: 'IBEX', name: 'IBEX 35',       flag: '🇪🇸' },
       { symbol: '^AEX',       short: 'AEX',  name: 'AEX (Netherlands)', flag: '🇳🇱' },
@@ -87,8 +89,8 @@ const REGIONS: RegionGroup[] = [
     icon: '🌏',
     items: [
       { symbol: '^N225',     short: 'N225',   name: 'Nikkei 225', flag: '🇯🇵' },
-      { symbol: '^HSI',      short: 'HSI',    name: 'Hang Seng',  flag: '🇭🇰', fallback: 'EWH' },
-      { symbol: '000001.SS', short: 'SSE',    name: 'Shanghai',   flag: '🇨🇳', fallback: '^SSEC' },
+      { symbol: '^HSI',      short: 'HSI',    name: 'Hang Seng',  flag: '🇭🇰', fallback: { symbol: 'EWH', short: 'EWH', name: 'Hong Kong (ETF)' } },
+      { symbol: '000001.SS', short: 'SSE',    name: 'Shanghai',   flag: '🇨🇳', fallback: { symbol: '^SSEC', short: 'SSE', name: 'Shanghai' } },
       { symbol: '^AXJO',     short: 'ASX',    name: 'ASX 200',    flag: '🇦🇺' },
       { symbol: '^KS11',     short: 'KOSPI',  name: 'KOSPI',      flag: '🇰🇷' },
       { symbol: '^BSESN',    short: 'SENSEX', name: 'BSE Sensex', flag: '🇮🇳' },
@@ -99,26 +101,17 @@ const REGIONS: RegionGroup[] = [
     ],
   },
   {
-    key: 'mideast',
-    label: 'Middle East',
-    icon: '🕌',
-    items: [
-      { symbol: '^TA125.TA', short: 'TA-125', name: 'Tel Aviv 125',  flag: '🇮🇱', fallback: 'EIS' },
-      { symbol: '^TASI.SR',  short: 'TASI',   name: 'Tadawul (Saudi)', flag: '🇸🇦', fallback: 'KSA' },
-      { symbol: 'XU100.IS',  short: 'BIST',   name: 'BIST 100 (Turkey)', flag: '🇹🇷', fallback: 'TUR' },
-      { symbol: 'QAT',       short: 'QAT',    name: 'Qatar (ETF)',   flag: '🇶🇦' },
-      { symbol: 'UAE',       short: 'UAE',    name: 'UAE (ETF)',     flag: '🇦🇪' },
-    ],
-  },
-  {
-    key: 'africa',
-    label: 'Africa',
+    key: 'mea',
+    label: 'Middle East & Africa',
     icon: '🌍',
     items: [
-      { symbol: 'EZA',  short: 'EZA',  name: 'South Africa (ETF)', flag: '🇿🇦' },
-      { symbol: 'NGE',  short: 'NGE',  name: 'Nigeria (ETF)',      flag: '🇳🇬' },
-      { symbol: 'EGPT', short: 'EGPT', name: 'Egypt (ETF)',        flag: '🇪🇬' },
-      { symbol: 'AFK',  short: 'AFK',  name: 'Africa (ETF)',       flag: '🌍' },
+      { symbol: '^TA125.TA', short: 'TA-125', name: 'Tel Aviv 125',      flag: '🇮🇱', fallback: { symbol: 'EIS', short: 'EIS', name: 'Israel (ETF)' } },
+      { symbol: '^TASI.SR',  short: 'TASI',   name: 'Tadawul (Saudi)',   flag: '🇸🇦', fallback: { symbol: 'KSA', short: 'KSA', name: 'Saudi Arabia (ETF)' } },
+      { symbol: 'XU100.IS',  short: 'BIST',   name: 'BIST 100 (Turkey)', flag: '🇹🇷', fallback: { symbol: 'TUR', short: 'TUR', name: 'Turkey (ETF)' } },
+      { symbol: 'QAT',       short: 'QAT',    name: 'Qatar (ETF)',       flag: '🇶🇦' },
+      { symbol: 'UAE',       short: 'UAE',    name: 'UAE (ETF)',         flag: '🇦🇪' },
+      { symbol: '^J203.JO',  short: 'JSE',    name: 'JSE All Share (South Africa)', flag: '🇿🇦', fallback: { symbol: 'EZA', short: 'EZA', name: 'South Africa (ETF)' } },
+      { symbol: 'AFK',       short: 'AFK',    name: 'Africa (ETF)',      flag: '🌍' },
     ],
   },
 ];
@@ -165,11 +158,11 @@ export default function IndicesPanel() {
     const s: string[] = [];
     REGIONS.forEach(r => r.items.forEach(i => {
       s.push(i.symbol);
-      if (i.fallback) s.push(i.fallback);
+      if (i.fallback) s.push(i.fallback.symbol);
     }));
     return Array.from(new Set(s));
   }, []);
-  const matrix = usePerfMatrix(allSymbols);
+  const { matrix, settled } = usePerfMatrix(allSymbols);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -234,19 +227,24 @@ export default function IndicesPanel() {
       label: region.label,
       icon: region.icon,
       rows: region.items.map(meta => {
-        const primary = quotes[meta.symbol.toUpperCase()];
-        const fb = meta.fallback ? quotes[meta.fallback.toUpperCase()] : undefined;
-        const q = primary && isFinite(primary.price) && primary.price > 0 ? primary : fb;
-        // History follows the same instrument as the quote (index first, proxy ETF otherwise).
-        const keys = [q?.symbol?.toUpperCase(), meta.symbol.toUpperCase(), meta.fallback?.toUpperCase()].filter(Boolean) as string[];
-        const h = keys.map(k => matrix[k]).find(Boolean);
+        // Quote and history always come from the same instrument: the index
+        // when it has both, otherwise its stand-in (shown under its own name).
+        const pick = (symbol: string) => {
+          const q = quotes[symbol.toUpperCase()];
+          const h = matrix[symbol.toUpperCase()];
+          return q && isFinite(q.price) && q.price > 0 && h ? { q, h } : null;
+        };
+        const main = pick(meta.symbol);
+        const alt = !main && meta.fallback ? pick(meta.fallback.symbol) : null;
+        const src = main || alt;
+        const label = alt && meta.fallback ? meta.fallback : meta;
         return {
           id: meta.symbol,
-          short: meta.short,
-          name: meta.name,
+          short: label.short,
+          name: label.name,
           flag: meta.flag,
-          priceText: q ? fmtPrice(q.price) : h ? fmtPrice(h.last) : '—',
-          perf: horizonsToPerf(h, q && isFinite(q.changePercent) ? q.changePercent : null),
+          priceText: src ? fmtPrice(src.q.price) : '',
+          perf: src ? horizonsToPerf(src.h, isFinite(src.q.changePercent) ? src.q.changePercent : null) : {},
           ...ROW_TUNING[meta.short],
         };
       }),
@@ -263,7 +261,7 @@ export default function IndicesPanel() {
           short: b.short,
           name: `${b.name} ${b.short}`,
           flag: b.flag,
-          priceText: r ? `${r.yield.toFixed(2)}%` : '—',
+          priceText: r ? `${r.yield.toFixed(2)}%` : '',
           // Yield change in basis points over each horizon.
           perf: {
             '1D': r?.deltaBp ?? null,
@@ -283,19 +281,28 @@ export default function IndicesPanel() {
   const btpBund = bonds.IT10Y && bonds.DE10Y ? (bonds.IT10Y.yield - bonds.DE10Y.yield) * 100 : null;
   const us2s10s = bonds.US10Y && bonds.US2Y ? (bonds.US10Y.yield - bonds.US2Y.yield) * 100 : null;
 
+  // Tiles wait for both feeds (quotes and history) so none appears half-filled.
+  const pending = !settled || (loading && !Object.keys(quotes).length);
+
   return (
     <div className="p-3">
-      <MarketHeatmap groups={groups} loading={loading} error={err} />
-      <div className="mt-1 pt-2 border-t border-[#1e293b] flex items-center gap-4 text-[10px]">
-        <span>
-          <span className="text-gray-500 uppercase tracking-wide">BTP–Bund </span>
-          <span className="text-gray-200 tabular-nums font-semibold">{btpBund == null ? '—' : `${btpBund.toFixed(0)} bp`}</span>
-        </span>
-        <span>
-          <span className="text-gray-500 uppercase tracking-wide">US 2s10s </span>
-          <span className={`tabular-nums font-semibold ${us2s10s != null && us2s10s < 0 ? 'text-red-400' : 'text-gray-200'}`}>{us2s10s == null ? '—' : `${us2s10s > 0 ? '+' : ''}${us2s10s.toFixed(0)} bp`}</span>
-        </span>
-      </div>
+      <MarketHeatmap groups={groups} loading={pending} error={err} />
+      {(btpBund != null || us2s10s != null) && (
+        <div className="mt-1 pt-2 border-t border-[#1e293b] flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px]">
+          {btpBund != null && (
+            <span>
+              <span className="text-gray-500 uppercase tracking-wide">BTP–Bund </span>
+              <span className="text-gray-200 tabular-nums font-semibold">{btpBund.toFixed(0)} bp</span>
+            </span>
+          )}
+          {us2s10s != null && (
+            <span>
+              <span className="text-gray-500 uppercase tracking-wide">US 2s10s </span>
+              <span className={`tabular-nums font-semibold ${us2s10s < 0 ? 'text-red-400' : 'text-gray-200'}`}>{us2s10s > 0 ? '+' : ''}{us2s10s.toFixed(0)} bp</span>
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

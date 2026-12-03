@@ -16,6 +16,7 @@ const CrossAssetTiles = dynamic(() => import('@/components/CrossAssetTiles'), { 
 const IndicesPanel = dynamic(() => import('@/components/IndicesPanel'), { ssr: false });
 const EconomicCalendarPanel = dynamic(() => import('@/components/EconomicCalendarPanel'), { ssr: false });
 const TopAssetsPanel = dynamic(() => import('@/components/TopAssetsPanel'), { ssr: false });
+const LiquidityConditions = dynamic(() => import('@/components/LiquidityConditions'), { ssr: false });
 
 // ─── Types ───────────────────────────────────────────────────────────
 interface SectorPerformance {
@@ -254,7 +255,8 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
       const r = await fetchT('/api/sector-performance', 12000, { cache: 'no-store' });
       if (!r.ok) throw new Error('sector');
       const j = await r.json();
-      const sectors = j.sectors || [];
+      const sectors: SectorPerformance[] = (Array.isArray(j.sectors) ? j.sectors : [])
+        .filter((s: Partial<SectorPerformance> | null) => !!s && typeof s.sector === 'string' && s.sector.length > 0);
       setSectorData(sectors);
       setDataHealth(h => ({ ...h, sector: sectors.length > 0 }));
       setLastUpdated(j.lastUpdated || new Date().toISOString());
@@ -796,10 +798,13 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
               </div>
             </Panel>
 
-            {/* ─── ROW 0.5: Top Assets by Market Cap (companies + gold/silver/crypto) ─── */}
+            {/* ─── ROW 0.5: Top Assets by Market Cap | Liquidity Conditions ─── */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-2">
-              <Panel title="Top Assets by Market Cap" className="lg:col-span-12 min-h-[300px]">
+              <Panel title="Top Assets by Market Cap" className="lg:col-span-6 min-h-[300px]">
                 <TopAssetsPanel />
+              </Panel>
+              <Panel title="Liquidity Conditions" badge="INDEX" className="lg:col-span-6 min-h-[420px]">
+                <LiquidityConditions />
               </Panel>
             </div>
 
@@ -903,21 +908,21 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
                           <span className="text-base font-bold text-white">{stockDetail.symbol}</span>
                         </span>
                         <span className={`text-sm font-bold ${pctColor(stockDetail.regularMarketChangePercent ?? 0)}`}>
-                          {stockDetail.regularMarketPrice ? `$${fmt(stockDetail.regularMarketPrice)}` : '—'}
+                          {stockDetail.regularMarketPrice ? `$${fmt(stockDetail.regularMarketPrice)}` : ''}
                         </span>
                       </div>
                       <p className="text-gray-400 text-[10px] truncate">{stockDetail.shortName || stockDetail.longName || ''}</p>
                       <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 mt-2">
                         {([
-                          ['% Change', stockDetail.regularMarketChangePercent != null ? `${fmtPct(stockDetail.regularMarketChangePercent)}%` : '—'],
-                          ['Sector', stockDetail.sector || '—'],
-                          ['Volume', stockDetail.regularMarketVolume ? fmtNum(stockDetail.regularMarketVolume) : '—'],
-                          ['Avg Vol (3M)', stockDetail.averageDailyVolume3Month ? fmtNum(stockDetail.averageDailyVolume3Month) : '—'],
-                          ['52W High', stockDetail.fiftyTwoWeekHigh ? `$${fmt(stockDetail.fiftyTwoWeekHigh)}` : '—'],
-                          ['52W Low', stockDetail.fiftyTwoWeekLow ? `$${fmt(stockDetail.fiftyTwoWeekLow)}` : '—'],
-                          ['50D Avg', stockDetail.fiftyDayAverage ? `$${fmt(stockDetail.fiftyDayAverage)}` : '—'],
-                          ['200D Avg', stockDetail.twoHundredDayAverage ? `$${fmt(stockDetail.twoHundredDayAverage)}` : '—'],
-                        ] as [string, string][]).map(([label, val]) => (
+                          ['% Change', stockDetail.regularMarketChangePercent != null ? `${fmtPct(stockDetail.regularMarketChangePercent)}%` : ''],
+                          ['Sector', stockDetail.sector || ''],
+                          ['Volume', stockDetail.regularMarketVolume ? fmtNum(stockDetail.regularMarketVolume) : ''],
+                          ['Avg Vol (3M)', stockDetail.averageDailyVolume3Month ? fmtNum(stockDetail.averageDailyVolume3Month) : ''],
+                          ['52W High', stockDetail.fiftyTwoWeekHigh ? `$${fmt(stockDetail.fiftyTwoWeekHigh)}` : ''],
+                          ['52W Low', stockDetail.fiftyTwoWeekLow ? `$${fmt(stockDetail.fiftyTwoWeekLow)}` : ''],
+                          ['50D Avg', stockDetail.fiftyDayAverage ? `$${fmt(stockDetail.fiftyDayAverage)}` : ''],
+                          ['200D Avg', stockDetail.twoHundredDayAverage ? `$${fmt(stockDetail.twoHundredDayAverage)}` : ''],
+                        ] as [string, string][]).filter(([, val]) => val).map(([label, val]) => (
                           <div key={label} className="flex justify-between">
                             <span className="text-gray-500">{label}</span>
                             <span className="text-gray-200 font-mono truncate ml-1">{val}</span>
@@ -1263,8 +1268,8 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
                                 <span className="text-[10px] text-gray-400 truncate">{ev.company}</span>
                               </div>
                               <div className="flex items-center gap-2 shrink-0 text-right">
-                                <span className="text-[9px] px-1 py-0.5 rounded bg-white/5 text-gray-400">{ev.time === 'AMC' ? 'After close' : ev.time === 'BMO' ? 'Pre-market' : ev.time || '—'}</span>
-                                <span className="text-[10px] text-gray-300 w-16 truncate">{ev.actual || ev.epsEstimate || ev.estimate || '—'}</span>
+                                {(() => { const when = ev.time === 'AMC' ? 'After close' : ev.time === 'BMO' ? 'Pre-market' : ev.time; return when ? <span className="text-[9px] px-1 py-0.5 rounded bg-white/5 text-gray-400">{when}</span> : null; })()}
+                                {(ev.actual || ev.epsEstimate || ev.estimate) && <span className="text-[10px] text-gray-300 w-16 truncate">{ev.actual || ev.epsEstimate || ev.estimate}</span>}
                               </div>
                             </div>
                           ))}
@@ -1303,7 +1308,7 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
                               </div>
                               <div className="flex items-center gap-2 shrink-0 text-right tabular-nums">
                                 <span className="text-[10px] text-gray-400">${r.epsActual.toFixed(2)}{r.epsEstimate != null ? ` vs $${r.epsEstimate.toFixed(2)}` : ''}</span>
-                                <span className="text-[10px] font-bold text-emerald-400 w-14">{r.surprisePct != null ? `+${r.surprisePct.toFixed(1)}%` : '—'}</span>
+                                <span className="text-[10px] font-bold text-emerald-400 w-14">{r.surprisePct != null ? `+${r.surprisePct.toFixed(1)}%` : ''}</span>
                               </div>
                             </div>
                           ))}
@@ -1324,7 +1329,7 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
                               </div>
                               <div className="flex items-center gap-2 shrink-0 text-right tabular-nums">
                                 <span className="text-[10px] text-gray-400">${r.epsActual.toFixed(2)}{r.epsEstimate != null ? ` vs $${r.epsEstimate.toFixed(2)}` : ''}</span>
-                                <span className="text-[10px] font-bold text-red-400 w-14">{r.surprisePct != null ? `${r.surprisePct.toFixed(1)}%` : '—'}</span>
+                                <span className="text-[10px] font-bold text-red-400 w-14">{r.surprisePct != null ? `${r.surprisePct.toFixed(1)}%` : ''}</span>
                               </div>
                             </div>
                           ))}
@@ -1495,12 +1500,12 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
                     </div>
                     <div className="bg-white/[0.02] border border-[#1e293b] rounded-lg p-2.5 text-center">
                       <p className="text-[8px] text-gray-500 uppercase tracking-wider mb-0.5">Best Sector</p>
-                      <p className="text-sm font-bold text-emerald-400 truncate">{industryRanks[0]?.sector?.replace('Technology', 'Tech').replace('Consumer ', '') || '—'}</p>
+                      <p className="text-sm font-bold text-emerald-400 truncate">{industryRanks[0]?.sector?.replace('Technology', 'Tech').replace('Consumer ', '') || ''}</p>
                       <p className="text-[8px] text-emerald-400/70">{fmtPct(industryRanks[0]?.daily || 0)}%</p>
                     </div>
                     <div className="bg-white/[0.02] border border-[#1e293b] rounded-lg p-2.5 text-center">
                       <p className="text-[8px] text-gray-500 uppercase tracking-wider mb-0.5">Worst Sector</p>
-                      <p className="text-sm font-bold text-red-400 truncate">{industryRanks[industryRanks.length - 1]?.sector?.replace('Technology', 'Tech').replace('Consumer ', '') || '—'}</p>
+                      <p className="text-sm font-bold text-red-400 truncate">{industryRanks[industryRanks.length - 1]?.sector?.replace('Technology', 'Tech').replace('Consumer ', '') || ''}</p>
                       <p className="text-[8px] text-red-400/70">{fmtPct(industryRanks[industryRanks.length - 1]?.daily || 0)}%</p>
                     </div>
                   </div>

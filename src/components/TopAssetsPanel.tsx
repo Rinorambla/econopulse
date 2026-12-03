@@ -10,12 +10,12 @@ type AssetRow = {
   spark: number[]; country: string; flag: string; kind: 'company' | 'metal' | 'crypto';
 };
 
-const fmtCap = (n: number) => n >= 1e12 ? `$${(n / 1e12).toFixed(3)} T` : `$${(n / 1e9).toFixed(0)} B`;
+const fmtCap = (n: number) => n >= 1e12 ? `$${(n / 1e12).toFixed(2)} T` : `$${(n / 1e9).toFixed(0)} B`;
 const fmtPrice = (n: number) => n >= 1000 ? `$${n.toLocaleString('en-US', { maximumFractionDigits: 0 })}` : `$${n.toFixed(2)}`;
 
 function Spark({ data }: { data: number[] }) {
-  if (!data || data.length < 2) return <span className="text-gray-600 text-[10px]">—</span>;
-  const W = 96, H = 26, pad = 2;
+  if (!data || data.length < 2) return null;
+  const W = 80, H = 26, pad = 2;
   const min = Math.min(...data), max = Math.max(...data);
   const span = max - min || 1;
   const x = (i: number) => pad + (i / (data.length - 1)) * (W - pad * 2);
@@ -62,16 +62,16 @@ export default function TopAssetsPanel() {
 
   return (
     <div className="p-2 overflow-x-auto">
-      <table className="w-full text-[11px] min-w-[640px]">
+      <table className="w-full text-[11px]">
         <thead>
           <tr className="text-[9px] uppercase tracking-wider text-gray-500 border-b border-slate-800/60">
             <th className="text-left py-1.5 pl-2 w-8">#</th>
             <th className="text-left py-1.5">Name</th>
-            <th className="text-right py-1.5">Market Cap</th>
-            <th className="text-right py-1.5">Price</th>
-            <th className="text-right py-1.5">Today</th>
-            <th className="text-center py-1.5 hidden sm:table-cell">30 Days</th>
-            <th className="text-right py-1.5 pr-2 hidden md:table-cell">Country</th>
+            <th className="text-right py-1.5 pl-2 whitespace-nowrap">Market Cap</th>
+            <th className="text-right py-1.5 pl-3 hidden min-[420px]:table-cell">Price</th>
+            <th className="text-right py-1.5 pl-3">Today</th>
+            <th className="text-center py-1.5 pl-2 whitespace-nowrap hidden sm:table-cell lg:hidden xl:table-cell">30 Days</th>
+            <th className="text-right py-1.5 pr-2 hidden 2xl:table-cell">Country</th>
           </tr>
         </thead>
         <tbody>
@@ -81,7 +81,7 @@ export default function TopAssetsPanel() {
             return (
               <tr key={r.symbol} className={`border-b border-slate-800/40 last:border-0 hover:bg-white/[0.03] ${highlight}`}>
                 <td className="py-1.5 pl-2 text-gray-400 tabular-nums">{r.rank}</td>
-                <td className="py-1.5">
+                <td className="py-1.5 w-full max-w-0">
                   <div className="flex items-center gap-2 min-w-0">
                     {r.icon ? (
                       <span className="w-5 h-5 rounded-full bg-slate-800 flex items-center justify-center text-[11px] shrink-0">{r.icon}</span>
@@ -100,13 +100,13 @@ export default function TopAssetsPanel() {
                     </span>
                   </div>
                 </td>
-                <td className="py-1.5 text-right text-gray-100 font-semibold tabular-nums">{fmtCap(r.marketCap)}</td>
-                <td className="py-1.5 text-right text-gray-200 tabular-nums">{fmtPrice(r.price)}</td>
-                <td className={`py-1.5 text-right font-semibold tabular-nums ${up ? 'text-emerald-400' : 'text-red-400'}`}>
-                  {r.todayPct == null ? '—' : `${up ? '+' : ''}${r.todayPct.toFixed(2)}%`}
+                <td className="py-1.5 pl-2 text-right text-gray-100 font-semibold tabular-nums whitespace-nowrap">{fmtCap(r.marketCap)}</td>
+                <td className="py-1.5 pl-3 text-right text-gray-200 tabular-nums whitespace-nowrap hidden min-[420px]:table-cell">{fmtPrice(r.price)}</td>
+                <td className={`py-1.5 pl-3 text-right font-semibold tabular-nums whitespace-nowrap ${up ? 'text-emerald-400' : 'text-red-400'}`}>
+                  {r.todayPct == null ? '' : `${up ? '+' : ''}${r.todayPct.toFixed(2)}%`}
                 </td>
-                <td className="py-1.5 text-center hidden sm:table-cell"><Spark data={r.spark} /></td>
-                <td className="py-1.5 pr-2 text-right text-gray-400 hidden md:table-cell whitespace-nowrap">{r.flag !== '🌐' ? `${r.flag} ${r.country}` : '—'}</td>
+                <td className="py-1.5 pl-2 text-center hidden sm:table-cell lg:hidden xl:table-cell"><Spark data={r.spark} /></td>
+                <td className="py-1.5 pl-3 pr-2 text-right text-gray-400 hidden 2xl:table-cell whitespace-nowrap">{r.flag !== '🌐' ? `${r.flag} ${r.country}` : 'Global'}</td>
               </tr>
             );
           })}

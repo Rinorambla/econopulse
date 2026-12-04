@@ -39,7 +39,10 @@ export async function GET(req: NextRequest) {
           ...rateLimitHeaders(rl),
           // Fundamentals change quarterly; cache at the CDN but always revalidate in the
           // browser so schema upgrades are picked up immediately.
-          'Cache-Control': 'public, max-age=0, must-revalidate, s-maxage=21600, stale-while-revalidate=86400',
+          // An answer built while a source was unreachable must not stick at the CDN.
+          'Cache-Control': data.degraded
+            ? 'no-store'
+            : 'public, max-age=0, must-revalidate, s-maxage=21600, stale-while-revalidate=86400',
         },
       }
     );

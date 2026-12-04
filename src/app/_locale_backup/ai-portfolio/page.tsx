@@ -2,8 +2,6 @@
 
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import RequirePlan from '@/components/RequirePlan';
-import { ArrowLeftIcon } from '@heroicons/react/24/outline';
-import { NavigationLink } from '@/components/Navigation';
 import Footer from '@/components/Footer';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine, Cell, LabelList } from 'recharts';
 
@@ -530,7 +528,7 @@ function augmentWithRegional(base: PortfolioData): PortfolioData {
     }));
     clone['europe'] = {
       name: 'Europe Portfolio',
-      description: 'Major European equities via regional ETFs. Click "View Stocks" to see underlying ADRs.',
+      description: 'Major European equities through regional ETFs, with the individual ADRs under Underlying stocks.',
       performance: aggregatePerf(weightedStocks),
       holdings: etfHoldings,
       underlyingStocks: weightedStocks.slice(0, 35) // ADR stocks shown on "View Stocks" click
@@ -550,7 +548,7 @@ function augmentWithRegional(base: PortfolioData): PortfolioData {
     }));
     clone['emerging_markets'] = {
       name: 'Emerging Markets Portfolio',
-      description: 'Major EM equities via regional ETFs. Click "View Stocks" to see underlying ADRs.',
+      description: 'Major emerging-market equities through regional ETFs, with the individual ADRs under Underlying stocks.',
       performance: aggregatePerf(weightedStocks),
       holdings: etfHoldings,
       underlyingStocks: weightedStocks.slice(0, 35) // ADR stocks shown on "View Stocks" click
@@ -589,6 +587,14 @@ export default function AIPortfolioPage() {
   const [activePeriods, setActivePeriods] = useState<string[]>(['daily','weekly','monthly','yearly']);
   const [barPeriod, setBarPeriod] = useState<'daily'|'weekly'|'monthly'|'quarterly'|'yearly'>('monthly');
   const [barSort, setBarSort] = useState<'name'|'performance'>('performance');
+  // Phones get shorter portfolio names on the chart axis so the bars keep their room.
+  const [narrow, setNarrow] = useState(false);
+  useEffect(() => {
+    const measure = () => setNarrow(window.innerWidth < 640);
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
   // Stock picker modal state
   const [stocksModal, setStocksModal] = useState<{ open: boolean; portfolio: string; sector: string; stocks: any[] }>({
     open: false,
@@ -616,23 +622,6 @@ export default function AIPortfolioPage() {
   }, [])
   // AI signal banner (from MarketInteractiveChart)
   // AI signal banner removed per requirements; top pick card retained
-
-  // Rank portfolios by AI entry desirability
-  const aiRankings = useMemo(() => {
-    if (!economicPortfolios) return [] as Array<{ key:string; fullName:string; name:string; entry:number; exit:number; score:number; reasons:string[] }>
-    const rows: Array<{ key:string; fullName:string; name:string; entry:number; exit:number; score:number; reasons:string[] }> = []
-    Object.entries(economicPortfolios).forEach(([key, p]) => {
-      const sig = computePortfolioAISignal(p, currentRegime)
-      if (!sig) return
-      const fullName = p.name || key
-      const name = fullName.replace(' Portfolio','')
-      // Composite score: favor high entry, penalize high exit beyond 40
-      const score = sig.entry - Math.max(0, sig.exit - 40) * 0.6
-      rows.push({ key, fullName, name, entry: sig.entry, exit: sig.exit, score, reasons: sig.reasons })
-    })
-    rows.sort((a,b)=> b.score - a.score)
-    return rows
-  }, [economicPortfolios, currentRegime])
 
   useEffect(() => {
     fetchEconomicPortfolios();
@@ -1316,106 +1305,109 @@ export default function AIPortfolioPage() {
 
   const renderPortfolio = (portfolioKey: string, portfolioData: any) => {
     if (!portfolioData || !portfolioData.holdings) return null;
-  // Per-portfolio AI Entry/Exit chips removed per requirements
+    const score: number | null = typeof portfolioData.aiScore === 'number' ? portfolioData.aiScore : null;
+    const scoreColor = score == null ? '#64748b' : score > 75 ? '#10B981' : score > 50 ? '#3B82F6' : score > 35 ? '#F59E0B' : '#EF4444';
+    const scoreLabel = score == null ? '' : score > 75 ? 'Strong' : score > 50 ? 'Moderate' : score > 35 ? 'Weak' : 'Very weak';
+    const expanded = expandedHoldings.has(portfolioKey);
+    const holdings = [...(portfolioData.holdings || [])]
+      .sort((a: any, b: any) => parsePct(b.change || b.performance?.daily) - parsePct(a.change || a.performance?.daily));
+    const shown = holdings.slice(0, expanded ? holdings.length : 5);
     return (
-  <div key={portfolioKey} id={`portfolio-${portfolioKey}`} className="group relative bg-gradient-to-br from-white/[0.03] to-transparent border border-white/[0.06] rounded-2xl shadow-lg p-6 hover:border-white/[0.12] hover:shadow-xl transition-all duration-300 scroll-mt-20 overflow-hidden">
-        <div className="pointer-events-none absolute -top-10 -right-10 w-32 h-32 rounded-full bg-indigo-500/5 blur-2xl opacity-0 group-hover:opacity-100 transition-opacity duration-500" />
-        <div className="border-b border-white/[0.06] pb-4 mb-4 flex items-start justify-between gap-4">
-          <div>
-            <h3 className="text-lg font-bold text-white mb-1">{portfolioData.name}</h3>
-            <p className="text-xs text-gray-500 leading-relaxed">{portfolioData.description}</p>
-            {typeof portfolioData.aiScore === 'number' && (
-              <div className="mt-1 text-[10px] tracking-wide uppercase text-gray-500">
-                AI Score: <span className={`${portfolioData.aiScore>75?'text-green-400':portfolioData.aiScore>50?'text-blue-400':portfolioData.aiScore>35?'text-amber-400':'text-red-400'}`}>{portfolioData.aiScore}</span> • {portfolioData.aiScore>75?'Strong':portfolioData.aiScore>50?'Moderate':portfolioData.aiScore>35?'Weak':'Very Weak'} momentum
-              </div>
-            )}
+      <div key={portfolioKey} id={`portfolio-${portfolioKey}`} className="flex flex-col rounded-xl border border-white/[0.08] bg-white/[0.02] scroll-mt-20">
+        <div className="flex items-start justify-between gap-4 px-4 pt-4 pb-3 sm:px-5">
+          <div className="min-w-0">
+            <h3 className="text-[15px] font-semibold text-white">{portfolioData.name}</h3>
+            <p className="mt-0.5 text-xs leading-relaxed text-gray-500">{portfolioData.description}</p>
           </div>
-          {typeof portfolioData.aiScore === 'number' && (
-            <div className="relative w-16 h-16 shrink-0">
-              <svg viewBox="0 0 36 36" className="w-16 h-16">
-                <path strokeWidth="3" stroke="#334155" fill="none" d="M18 2a16 16 0 1 1 0 32 16 16 0 0 1 0-32" />
-                <path strokeLinecap="round" strokeWidth="3" fill="none" d="M18 2 a16 16 0 0 1 0 32 a16 16 0 0 1 0 -32" stroke={portfolioData.aiScore>75?'#10B981':portfolioData.aiScore>50?'#3B82F6':portfolioData.aiScore>35?'#F59E0B':'#EF4444'} strokeDasharray={`${(portfolioData.aiScore/100)*100} ${(1-portfolioData.aiScore/100)*100}`} strokeDashoffset="25" />
-              </svg>
-              <div className="absolute inset-0 flex items-center justify-center text-xs font-semibold" style={{color: portfolioData.aiScore>75?'#10B981':portfolioData.aiScore>50?'#3B82F6':portfolioData.aiScore>35?'#F59E0B':'#EF4444'}}>{portfolioData.aiScore}</div>
+          {score != null && (
+            <div className="shrink-0 text-right" title="Momentum score from 0 to 100, based on the portfolio's returns from one day to one year">
+              <div className="text-2xl font-semibold leading-none tabular-nums" style={{ color: scoreColor }}>{score}</div>
+              <div className="mt-1 whitespace-nowrap text-[10px] uppercase tracking-wider text-gray-500">{scoreLabel} momentum</div>
             </div>
           )}
         </div>
-        
-        {/* Performance Section */}
-        <div className="grid grid-cols-4 gap-2 mb-4">
+
+        {/* Returns */}
+        <div className="grid grid-cols-5 border-y border-white/[0.06]">
           {[
             { label: '1D', key: 'daily' },
             { label: '1W', key: 'weekly' },
             { label: '1M', key: 'monthly' },
+            { label: '3M', key: 'quarterly' },
             { label: '1Y', key: 'yearly' },
           ].map(({ label, key }) => {
-            const val = portfolioData.performance?.[key] || '0.00%';
-            const num = parseFloat(String(val).replace(/[%+]/g, ''));
+            const val: string = portfolioData.performance?.[key] || '';
+            const num = parseFloat(val.replace(/[%+]/g, ''));
             return (
-              <div key={key} className="text-center p-2.5 bg-white/[0.03] border border-white/[0.04] rounded-xl">
-                <div className="text-[10px] font-medium text-gray-500 mb-1">{label}</div>
-                <div className={`text-sm font-bold ${num >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{val}</div>
+              <div key={key} className="border-r border-white/[0.06] px-1 py-2.5 text-center last:border-r-0">
+                <div className="text-[10px] font-medium text-gray-500">{label}</div>
+                <div className={`mt-0.5 text-[13px] font-semibold tabular-nums ${num >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{val}</div>
               </div>
             );
           })}
         </div>
 
         {/* Holdings */}
-        <div className="space-y-3">
-          <div className="flex items-center justify-between border-b border-white/[0.06] pb-2 mb-3">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-500">Holdings (ETFs) <span className="text-emerald-400/70 normal-case font-medium">· best performers first</span></h4>
-            <div className="flex gap-1.5">
-              {portfolioData.underlyingStocks?.length > 0 && (
-                <button
-                  onClick={() => loadUnderlyingStocksOnDemand(portfolioKey, portfolioData)}
-                  disabled={loadingStocks}
-                  className="text-[11px] px-2.5 py-1 bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/20 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  {loadingStocks ? '⏳ Loading...' : `📊 Stocks (${portfolioData.underlyingStocks.length})`}
-                </button>
-              )}
-              {portfolioData.holdings?.length > 5 && (
-                <button
-                  onClick={() => toggleHoldingsExpanded(portfolioKey)}
-                  className="text-[11px] px-2.5 py-1 bg-white/[0.04] hover:bg-white/[0.08] text-gray-400 border border-white/[0.06] rounded-lg transition-colors"
-                >
-                  {expandedHoldings.has(portfolioKey) ? '▲ Less' : `▼ All`}
-                </button>
-              )}
-            </div>
+        <div className="flex items-center justify-between gap-2 px-4 pt-3.5 pb-1.5 sm:px-5">
+          <h4 className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">Holdings</h4>
+          <div className="flex gap-1.5">
+            {portfolioData.underlyingStocks?.length > 0 && (
+              <button
+                onClick={() => loadUnderlyingStocksOnDemand(portfolioKey, portfolioData)}
+                disabled={loadingStocks}
+                className="rounded-md border border-white/[0.1] px-2 py-1 text-[11px] font-medium text-gray-300 transition-colors hover:bg-white/[0.06] hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {loadingStocks ? 'Loading…' : `Underlying stocks (${portfolioData.underlyingStocks.length})`}
+              </button>
+            )}
+            {holdings.length > 5 && (
+              <button
+                onClick={() => toggleHoldingsExpanded(portfolioKey)}
+                className="rounded-md border border-white/[0.1] px-2 py-1 text-[11px] font-medium text-gray-400 transition-colors hover:bg-white/[0.06] hover:text-white"
+              >
+                {expanded ? 'Show less' : `All ${holdings.length}`}
+              </button>
+            )}
           </div>
-          {[...(portfolioData.holdings || [])]
-            .sort((a: any, b: any) => parsePct(b.change || b.performance?.daily) - parsePct(a.change || a.performance?.daily))
-            .slice(0, expandedHoldings.has(portfolioKey) ? portfolioData.holdings.length : 5)
-            .map((stock: any, index: number) => (
-            <div key={index} className="flex items-center justify-between p-3 bg-white/[0.03] border border-white/[0.04] rounded-xl gap-3 overflow-hidden hover:bg-white/[0.05] transition-colors">
-              <div className="min-w-0 flex-1 flex items-center gap-2.5">
-                <img
-                  src={`https://assets.parqet.com/logos/symbol/${stock.ticker}?format=jpg`}
-                  alt=""
-                  className="w-7 h-7 rounded-full bg-slate-700 object-cover flex-shrink-0 ring-1 ring-white/10"
-                  onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
-                  loading="lazy"
-                />
-                <div className="min-w-0">
-                  <div className="font-bold text-sm text-white flex items-center gap-1.5">
-                    {stock.ticker}
-                    {index === 0 && parsePct(stock.change || stock.performance?.daily) > 0 && (
-                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 font-bold uppercase tracking-wide">🔥 Top</span>
-                    )}
-                  </div>
-                  <div className="text-[10px] text-gray-500 truncate">{stock.name}</div>
-                </div>
-                <span className="ml-auto shrink-0 text-[10px] px-1.5 py-0.5 rounded-md bg-indigo-500/10 text-indigo-300 border border-indigo-500/20 font-medium">{stock.weight}%</span>
-              </div>
-              <div className="shrink-0 text-right ml-3 w-24">
-                <div className="text-sm font-semibold text-white whitespace-nowrap leading-tight">${typeof stock.price === 'number' ? stock.price.toFixed(2) : '0.00'}</div>
-                <div className={`text-xs font-medium whitespace-nowrap leading-tight ${getPerformanceColor(stock.change || stock.performance?.daily || '0.00%')}`}>
-                  {stock.change || stock.performance?.daily || '0.00%'}
-                </div>
-              </div>
-            </div>
-          ))}
+        </div>
+        <div className="px-2 pb-2 sm:px-3">
+          <table className="w-full text-[12px]">
+            <thead>
+              <tr className="text-[10px] uppercase tracking-wider text-gray-600">
+                <th className="py-1.5 pl-2 text-left font-medium">ETF</th>
+                <th className="py-1.5 text-right font-medium">Weight</th>
+                <th className="py-1.5 text-right font-medium">Price</th>
+                <th className="py-1.5 pr-2 text-right font-medium">1D</th>
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((stock: any) => {
+                const change: string = stock.change || stock.performance?.daily || '';
+                return (
+                  <tr key={stock.ticker} className="border-t border-white/[0.05] transition-colors hover:bg-white/[0.03]">
+                    <td className="max-w-0 w-full py-2 pl-2">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <img
+                          src={`https://assets.parqet.com/logos/symbol/${stock.ticker}?format=jpg`}
+                          alt=""
+                          className="h-6 w-6 shrink-0 rounded-full bg-slate-700 object-cover ring-1 ring-white/10"
+                          onError={(e) => { (e.target as HTMLImageElement).style.visibility = 'hidden'; }}
+                          loading="lazy"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-semibold leading-tight text-white">{stock.ticker}</div>
+                          <div className="truncate text-[10px] leading-tight text-gray-500">{stock.name}</div>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap py-2 pl-3 text-right tabular-nums text-gray-300">{stock.weight}%</td>
+                    <td className="whitespace-nowrap py-2 pl-3 text-right tabular-nums text-gray-200">{typeof stock.price === 'number' ? `$${stock.price.toFixed(2)}` : ''}</td>
+                    <td className={`whitespace-nowrap py-2 pl-3 pr-2 text-right font-medium tabular-nums ${change ? getPerformanceColor(change) : ''}`}>{change}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       </div>
     );
@@ -1424,68 +1416,32 @@ export default function AIPortfolioPage() {
   return (
   <RequirePlan min="premium">
     <div className="min-h-screen bg-[var(--background)] text-white">
-      {/* Navigation Header */}
-      <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 border-b border-white/[0.06]">
-        <div className="container mx-auto px-6 py-3">
-          <div className="flex items-center">
-            <NavigationLink href="/" className="flex items-center space-x-2 text-gray-400 hover:text-white transition-colors">
-              <ArrowLeftIcon className="h-4 w-4" />
-              <span className="text-sm">Home</span>
-            </NavigationLink>
+      <div className="mx-auto max-w-7xl p-3 sm:p-5">
+        <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold tracking-tight text-white">AI Portfolio</h1>
+            <p className="mt-0.5 text-sm text-gray-500">Build an allocation from your goals, or study model portfolios by economic scenario.</p>
           </div>
-        </div>
-      </div>
-
-      <div className="container mx-auto p-6 max-w-7xl">
-        {/* Hero Section */}
-        <div className="relative mb-10 overflow-hidden rounded-2xl border border-white/[0.06] bg-gradient-to-br from-indigo-600/10 via-slate-900/60 to-emerald-600/10 p-8 sm:p-10">
-          <div className="pointer-events-none absolute -top-20 -right-20 w-60 h-60 rounded-full bg-indigo-500/10 blur-[80px]" />
-          <div className="pointer-events-none absolute -bottom-20 -left-20 w-60 h-60 rounded-full bg-emerald-500/10 blur-[80px]" />
-          <div className="relative">
-            <div className="inline-flex items-center gap-2 mb-4 px-3 py-1 rounded-full border border-indigo-500/30 bg-indigo-500/10 text-indigo-300 text-xs font-medium">
-              <span className="relative flex h-1.5 w-1.5"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-indigo-400 opacity-75"></span><span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-indigo-500"></span></span>
-              AI-Powered
-            </div>
-            <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-3">
-              Portfolio Intelligence
-            </h1>
-            <p className="text-white/50 max-w-xl text-base">
-              Create personalized investment portfolios with AI, explore regime-based allocations, and track live ETF & stock performance.
-            </p>
+          <div className="inline-flex rounded-lg border border-white/[0.08] bg-white/[0.03] p-0.5" role="tablist">
+            {([['ai-generator', 'AI Generator'], ['economic-portfolios', 'Economic Portfolios']] as const).map(([key, label]) => (
+              <button
+                key={key}
+                role="tab"
+                aria-selected={activeTab === key}
+                onClick={() => setActiveTab(key)}
+                className={`rounded-md px-3.5 py-1.5 text-[13px] font-medium transition-colors ${activeTab === key ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-white'}`}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         </div>
 
         <div className="space-y-6">
-          <div className="flex space-x-1 bg-white/[0.03] border border-white/[0.06] p-1 rounded-xl">
-            <button
-              onClick={() => setActiveTab('ai-generator')}
-              className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-medium transition-all duration-200 ${
-                activeTab === 'ai-generator'
-                  ? 'bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-lg shadow-indigo-600/20'
-                  : 'text-gray-400 hover:text-white hover:bg-white/[0.05]'
-              }`}
-            >
-              AI Generator
-            </button>
-            <button
-              onClick={() => setActiveTab('economic-portfolios')}
-              className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-medium transition-all duration-200 ${
-                activeTab === 'economic-portfolios'
-                  ? 'bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-lg shadow-indigo-600/20'
-                  : 'text-gray-400 hover:text-white hover:bg-white/[0.05]'
-              }`}
-            >
-              Economic Portfolios
-            </button>
-          </div>
-
           {activeTab === 'ai-generator' && (
             <div className="space-y-6">
               <div className="bg-gradient-to-br from-white/[0.04] to-transparent border border-white/[0.06] rounded-2xl p-6 sm:p-8">
-                <h2 className="text-xl font-bold mb-5 text-white flex items-center gap-2">
-                  <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-indigo-600/20 text-indigo-400">✨</span>
-                  Generate Your Portfolio
-                </h2>
+                <h2 className="text-lg font-semibold mb-5 text-white">Generate your portfolio</h2>
                 <div className="space-y-5">
                   <div>
                     <label className="block text-xs font-semibold uppercase tracking-wider mb-2 text-gray-400">
@@ -1519,9 +1475,9 @@ export default function AIPortfolioPage() {
                     className="w-full bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-500 hover:to-blue-500 text-white py-3 px-6 rounded-xl font-semibold shadow-lg shadow-indigo-600/20 disabled:opacity-40 disabled:cursor-not-allowed transition-all duration-200 hover:-translate-y-0.5 hover:shadow-indigo-500/30"
                   >
                     {isGenerating ? (
-                      <>⏳ Generating portfolio...</>
+                      <>Generating portfolio…</>
                     ) : (
-                      <>✨ Generate AI Portfolio</>
+                      <>Generate portfolio</>
                     )}
                   </button>
                 </div>
@@ -1530,9 +1486,8 @@ export default function AIPortfolioPage() {
               {(genError || generatedHoldings) && (
                 <div className="bg-gradient-to-br from-white/[0.04] to-transparent border border-white/[0.06] p-6 rounded-2xl space-y-6">
                   <div className="flex items-center justify-between">
-                    <h2 className="text-xl font-bold text-white flex items-center gap-2">
-                      <span className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-emerald-600/20 text-emerald-400 text-sm">📈</span>
-                      Generated Portfolio {genStats && <span className="text-xs font-normal text-gray-500">(Real Market Data)</span>}
+                    <h2 className="text-lg font-semibold text-white">
+                      Generated portfolio {genStats && <span className="ml-1 text-xs font-normal text-gray-500">live prices</span>}
                     </h2>
                     {genStats && (
                       <button onClick={()=> navigator.clipboard.writeText(generatedPortfolioText)} className="text-[11px] px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.06] text-gray-400 transition-colors">Copy Markdown</button>
@@ -1558,7 +1513,7 @@ export default function AIPortfolioPage() {
                         </div>
                         <div className="bg-white/[0.03] border border-white/[0.04] rounded-xl p-3">
                           <div className="text-gray-500 text-[10px] uppercase tracking-wider mb-1">Risk Profile</div>
-                          <div className="font-bold capitalize {genStats.risk==='high'?'text-red-400':genStats.risk==='low'?'text-green-400':'text-yellow-400'}">{genStats.risk}</div>
+                          <div className={`font-bold capitalize ${genStats.risk==='high'?'text-red-400':genStats.risk==='low'?'text-green-400':'text-yellow-400'}`}>{genStats.risk}</div>
                         </div>
                       </div>
                       <div className="overflow-auto rounded-xl border border-white/[0.06]">
@@ -1606,7 +1561,6 @@ export default function AIPortfolioPage() {
                           className="relative overflow-hidden rounded-md border border-amber-500/40 bg-gradient-to-br from-amber-900/40 via-slate-900/40 to-slate-900/60 p-4 text-[11px] leading-relaxed">
                           <div className="absolute inset-0 pointer-events-none [mask-image:radial-gradient(circle_at_30%_20%,white,transparent)] opacity-40" />
                           <div className="flex items-start gap-3">
-                            <div className="mt-0.5 text-amber-400">⚠️</div>
                             <div className="space-y-1">
                               <h4 className="text-amber-300 font-semibold tracking-wide text-[10px] uppercase">Important Disclaimer</h4>
                               <p className="text-gray-200">
@@ -1635,17 +1589,13 @@ export default function AIPortfolioPage() {
 
           {activeTab === 'economic-portfolios' && (
             <div className="space-y-6">
-              <div className="mb-6 flex justify-between items-center">
-                <div>
-                  <h2 className="text-2xl font-bold mb-2 text-white flex items-center gap-2">
-                    <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-emerald-600/20 text-emerald-400">💼</span>
-                    Economic Portfolios
-                  </h2>
-                  <div className="flex items-center space-x-2 text-sm text-gray-500">
-                    <span>Ready-to-use portfolios for different economic scenarios — ranked for the detected regime: <span className="text-indigo-300 font-semibold">{friendlyRegimeLabel(currentRegime)}</span></span>
-                  </div>
-                </div>
-                {/* auto-refresh hidden per requirements */}
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="text-lg font-semibold text-white">Economic Portfolios</h2>
+                {lastUpdated && !Number.isNaN(new Date(lastUpdated).getTime()) && (
+                  <span className="text-xs text-gray-500">
+                    Prices as of {new Date(lastUpdated).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
               </div>
 
               {loading ? (
@@ -1655,42 +1605,44 @@ export default function AIPortfolioPage() {
                 </div>
               ) : economicPortfolios ? (
                 <>
-                  {/* Performance Comparison Chart */}
-                  <div className="bg-gradient-to-br from-white/[0.03] to-transparent border border-white/[0.06] rounded-2xl shadow-lg p-6 mb-6">
-                    <div className="mb-4 flex items-center justify-between">
-                      <div className="flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-lg bg-indigo-600/20 border border-indigo-500/20 flex items-center justify-center text-indigo-300">📊</div>
-                        <div>
-                          <h3 className="text-xl font-bold text-white">Performance Overview</h3>
-                          <p className="text-xs text-gray-500">Compare portfolios across timeframes</p>
-                        </div>
-                      </div>
-                    </div>
+                  {/* Performance comparison */}
+                  <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-4 sm:p-5">
                     <div className="grid grid-cols-1 gap-6">
-                      {/* Bar Chart - Performance by Selected Period (Enhanced, now includes 1D) */}
-                      <div className="bg-white/[0.02] border border-white/[0.04] rounded-xl p-4">
-                        <div className="flex items-center justify-between mb-3 flex-wrap gap-3">
-                          <h4 className="text-lg font-semibold text-white">{barPeriod==='daily'?'Daily':barPeriod==='weekly'?'Weekly':barPeriod==='monthly'?'Monthly':barPeriod==='quarterly'?'Quarterly':'Yearly'} Performance (%)</h4>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {(['daily','weekly','monthly','quarterly','yearly'] as const).map(p=> (
-                              <button
-                                key={p}
-                                onClick={()=>setBarPeriod(p)}
-                                className={`px-2.5 py-1 text-xs rounded-lg border transition-colors ${barPeriod===p?'bg-indigo-600 text-white border-indigo-500 shadow-sm shadow-indigo-600/20':'bg-white/[0.04] text-gray-400 border-white/[0.06] hover:text-white'}`}
-                                title={p==='daily'?'Daily':p==='weekly'?'Weekly':p==='monthly'?'Monthly':p==='quarterly'?'Quarterly':'Yearly'}
-                              >
-                                {p==='daily'?'1D':p==='weekly'?'1W':p==='monthly'?'1M':p==='quarterly'?'3M':'1Y'}
-                              </button>
-                            ))}
-                            <button onClick={()=>setBarSort(s=> s==='performance'?'name':'performance')} className="px-2.5 py-1 text-xs rounded-lg border bg-white/[0.04] text-gray-400 border-white/[0.06] hover:text-white transition-colors" title="Toggle sort">
-                              Sort: {barSort==='performance'?'Perf':'Name'}
+                      <div>
+                        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                          <h3 className="text-sm font-semibold text-white">
+                            Performance
+                            <span className="ml-1.5 font-normal text-gray-500">
+                              {barPeriod==='daily'?'1-day':barPeriod==='weekly'?'1-week':barPeriod==='monthly'?'1-month':barPeriod==='quarterly'?'3-month':'1-year'} return
+                            </span>
+                          </h3>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="inline-flex rounded-lg border border-white/[0.08] bg-white/[0.03] p-0.5">
+                              {(['daily','weekly','monthly','quarterly','yearly'] as const).map(p=> (
+                                <button
+                                  key={p}
+                                  onClick={()=>setBarPeriod(p)}
+                                  aria-pressed={barPeriod===p}
+                                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${barPeriod===p?'bg-blue-600 text-white':'text-gray-400 hover:text-white'}`}
+                                >
+                                  {p==='daily'?'1D':p==='weekly'?'1W':p==='monthly'?'1M':p==='quarterly'?'3M':'1Y'}
+                                </button>
+                              ))}
+                            </div>
+                            <button
+                              onClick={()=>setBarSort(s=> s==='performance'?'name':'performance')}
+                              className="rounded-lg border border-white/[0.08] px-2.5 py-1 text-xs text-gray-400 transition-colors hover:text-white"
+                            >
+                              {barSort==='performance'?'Sorted by return':'Sorted by name'}
                             </button>
                           </div>
                         </div>
                         {(() => {
                           const data = barChartData();
-                          const longest = data.reduce((m,d)=> Math.max(m, d.name.length), 0);
-                          const yAxisWidth = Math.min(200, Math.max(90, longest * 8));
+                          const SHORT: Record<string,string> = { 'Goldilocks Economy': 'Goldilocks', 'Disinflation Soft Landing': 'Soft Landing', 'Weak Dollar & Global Rotation': 'Weak Dollar', 'Emerging Markets': 'Emerging' };
+                          const axisName = (n: string) => (narrow ? SHORT[n] || n : n);
+                          const longest = data.reduce((m,d)=> Math.max(m, axisName(d.name).length), 0);
+                          const yAxisWidth = Math.min(200, Math.max(narrow ? 70 : 90, longest * (narrow ? 7 : 8)));
                           const dynamicHeight = Math.max(280, data.length * 34); // 34px per row baseline
                           return (
                             <div style={{ width: '100%', height: dynamicHeight }}>
@@ -1708,7 +1660,7 @@ export default function AIPortfolioPage() {
                               </defs>
                                   <CartesianGrid strokeDasharray="2 4" stroke="#334155" horizontal={true} vertical={false} />
                                   <XAxis type="number" stroke="#94A3B8" tickFormatter={(v)=>`${v}%`} fontSize={11} domain={[ (dataMin: number)=> Math.min(-5, Math.floor(dataMin - 2)), (dataMax: number)=> Math.max(5, Math.ceil(dataMax + 2)) ]} />
-                                  <YAxis type="category" dataKey="name" stroke="#94A3B8" width={yAxisWidth} tick={{fontSize:11}} />
+                                  <YAxis type="category" dataKey="name" stroke="#94A3B8" width={yAxisWidth} tick={{fontSize:11}} tickFormatter={axisName} />
                                   <Tooltip content={<CustomTooltip />} />
                                   <ReferenceLine x={0} stroke="#64748B" strokeDasharray="3 3" />
                                   <Bar dataKey={barPeriod} radius={[0,4,4,0]} barSize={22} isAnimationActive onClick={(d:any)=> {
@@ -1719,9 +1671,8 @@ export default function AIPortfolioPage() {
                                     <LabelList dataKey={barPeriod} content={ValueLabel} />
                                     {data.map((entry,i)=> {
                                       const val = (entry as any)[barPeriod];
-                                      const isTop = aiRankings.length && aiRankings[0].name === entry.name;
-                                      const stroke = isTop ? '#F59E0B' : (val>=0?'#10B981':'#EF4444');
-                                      const sw = isTop ? 2 : 0.6;
+                                      const stroke = val>=0?'#10B981':'#EF4444';
+                                      const sw = 0.6;
                                       return <Cell key={`cell-${i}`} fill={val>=0?'url(#grad-pos)':'url(#grad-neg)'} stroke={stroke} strokeWidth={sw} />
                                     })}
                                   </Bar>
@@ -1730,10 +1681,6 @@ export default function AIPortfolioPage() {
                             </div>
                           );
                         })()}
-                        <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400">
-                          <span>Toggle timeframe & sort for comparative ranking.</span>
-                          <span>Click a bar for tooltip.</span>
-                        </div>
                       </div>
 
                       {/* Removed secondary line/area chart for simplified layout */}
@@ -1743,21 +1690,17 @@ export default function AIPortfolioPage() {
                   </div>
 
                   {/* Portfolio Cards */}
-                  <div className="grid gap-6 md:grid-cols-1 lg:grid-cols-2 xl:grid-cols-3">
+                  <div className="mt-4 grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
                     {Object.entries(economicPortfolios).map(([key, portfolio]) => 
                       renderPortfolio(key, portfolio)
                     )}
                   </div>
-                  {/* Disclaimers */}
-                  <div className="mt-10 space-y-3 text-[11px] leading-relaxed text-gray-500 border-t border-slate-700 pt-4">
-                    <h4 className="text-xs font-semibold tracking-wide text-gray-400 uppercase">Disclaimers</h4>
-                    <p><strong>Disclaimer 1:</strong> Past performance is not indicative of future results. Reported returns are computed from currently available market data and may differ from realizable outcomes.</p>
-                    <p><strong>Disclaimer 2:</strong> The information provided is for educational and informational purposes only and does not constitute financial, legal, tax advice or an investment recommendation.</p>
-                    <p><strong>Disclaimer 3:</strong> Price and performance data are sourced from third parties (e.g. Yahoo Finance / Tiingo) and provided “as is” without warranty of accuracy or completeness. Delays or discrepancies may occur.</p>
-                    <p><strong>Disclaimer 4:</strong> Synthetic portfolios (e.g. Europe / Emerging Markets) are automatically constructed via heuristics and may not represent an optimal allocation or one suitable for your risk profile.</p>
-                    <p><strong>Disclaimer 5:</strong> Always conduct your own due diligence or consult a qualified financial advisor before making investment decisions.</p>
-                    <p className="italic text-gray-600">By continuing to use this page you acknowledge full responsibility for any decisions made using the displayed data and analytics.</p>
-                  </div>
+                  <p className="mt-8 border-t border-white/[0.06] pt-4 text-[11px] leading-relaxed text-gray-500">
+                    Model portfolios are illustrative and are not investment advice or a recommendation. Returns are computed from
+                    third-party market data, which can be delayed or incomplete, and past performance does not predict future results.
+                    The Europe and Emerging Markets portfolios are assembled automatically from regional ETFs. Do your own research or
+                    consult a qualified adviser before investing.
+                  </p>
                 </>
               ) : (
                 <div className="bg-white/[0.03] border border-white/[0.06] p-6 rounded-2xl text-center">
@@ -1781,9 +1724,8 @@ export default function AIPortfolioPage() {
             <div className="p-4 border-b border-white/[0.06] bg-white/[0.02]">
               <div className="flex items-center justify-between">
                 <div>
-                  <h2 className="text-xl font-bold text-white mb-1 flex items-center gap-2">
-                    <span className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-indigo-600/20 text-indigo-300 text-sm">📊</span>
-                    Individual Stocks - {stocksModal.sector}
+                  <h2 className="text-lg font-semibold text-white mb-1">
+                    Individual stocks · {stocksModal.sector}
                   </h2>
                   <p className="text-sm text-gray-400">
                     Top performing stocks from {stocksModal.portfolio}

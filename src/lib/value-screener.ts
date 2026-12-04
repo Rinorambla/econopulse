@@ -4,6 +4,7 @@
 // years, positive 5y sales growth, positive net margin) via the Finviz screener,
 // then enriched with Yahoo metrics. A disk snapshot tracks membership over time so
 // stocks that stop qualifying are flagged to the user instead of silently vanishing.
+// The thresholds are the product's method: they are never sent to the browser.
 
 import fs from 'fs';
 import os from 'os';
@@ -40,21 +41,6 @@ export interface ScreenerResult {
   fetchedAt: string;
   live: boolean; // false when serving stale cache after a failed refresh
 }
-
-export const SCREEN_CRITERIA: Array<{ label: string; value: string }> = [
-  { label: 'Market cap', value: 'Mid $2B–$10B' },
-  { label: 'P/E', value: '< 15' },
-  { label: 'Forward P/E', value: '< 15' },
-  { label: 'Dividend yield', value: '> 3%' },
-  { label: 'Operating margin', value: '> 15%' },
-  { label: 'Net profit margin', value: '> 0%' },
-  { label: 'Return on equity', value: '> 10%' },
-  { label: 'LT debt/equity', value: '< 1' },
-  { label: 'EPS growth past 5y', value: '> 0%' },
-  { label: 'EPS growth this year', value: '> 0%' },
-  { label: 'EPS growth next 5y', value: '> 0%' },
-  { label: 'Sales growth past 5y', value: '> 0%' },
-];
 
 const FINVIZ_FILTERS = [
   'cap_mid',

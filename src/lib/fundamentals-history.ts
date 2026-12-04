@@ -1,13 +1,15 @@
-// Server-only: historical fundamentals for the Fundamental Chart (stockanalysis.com-style).
-// Primary source: Alpha Vantage INCOME_STATEMENT + BALANCE_SHEET + CASH_FLOW + EARNINGS
-// (~20y annual + ~80 quarters). Yahoo fundamentals-timeseries (~4y, all fields) fills any
-// gaps when Alpha Vantage is rate-limited (free tier: 25 req/day), and stale disk cache is
-// reused so long histories are never lost. Cached on disk for 24h (fundamentals change
-// quarterly).
+// Server-only: historical fundamentals for the Fundamental Chart.
+// Primary source for US-listed companies: the statements filed with the SEC
+// (see sec-fundamentals.ts), complete back to ~2008 with no quota. EODHD,
+// Alpha Vantage (free tier: 25 req/day) and Yahoo fundamentals-timeseries (~4y)
+// only fill what the SEC cannot provide, e.g. listings outside the US.
+// Cached for 24h (fundamentals change quarterly).
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { env } from '@/lib/env';
+import { fetchSecFundamentals, type SplitEvent } from '@/lib/sec-fundamentals';
 
 // Flow fields are summed over 4 quarters for TTM; stock (point-in-time) fields use the
 // latest quarter value.
@@ -52,19 +54,29 @@ export type FundamentalPoint = { date: string } & Record<FieldKey, number | null
 export interface FundamentalsHistory {
   version: number;
   symbol: string;
+  name: string | null;
+  exchange: string | null;
   currency: string;
+  /** Currency the shares trade in when it differs from the statements' (no valuation metrics then). */
+  priceCurrency: string | null;
   source: string;
-  complete: boolean; // all Alpha Vantage statements fetched (full history)
+  complete: boolean; // a source delivered the full statement history
   annual: FundamentalPoint[]; // ascending by date
   quarterly: FundamentalPoint[]; // ascending by date
   ttm: FundamentalPoint[]; // rolling 4-quarter aggregates, ascending
   fetchedAt: string;
+  /** A main source was unreachable for this answer: retried within a minute and never stored. */
+  degraded?: boolean;
 }
 
-const CACHE_VERSION = 5;
+const CACHE_VERSION = 6;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h for complete data
 const PARTIAL_TTL_MS = 2 * 60 * 60 * 1000; // retry sooner when AV was rate-limited
-const CACHE_DIR = path.join(process.cwd(), 'data-snapshots', 'fundamentals');
+// The project folder is read-only on serverless hosts; the temp folder is the fallback.
+const CACHE_DIRS = [
+  path.join(process.cwd(), 'data-snapshots', 'fundamentals'),
+  path.join(os.tmpdir(), 'econopulse', 'fundamentals'),
+];
 
 const memCache = new Map<string, FundamentalsHistory>();
 
@@ -99,33 +111,43 @@ function fill(map: PointMap, date: string, values: Partial<Record<FieldKey, numb
 
 // ── Cache ────────────────────────────────────────────────────────────────────
 
-function cacheFile(symbol: string): string {
+function cacheFile(dir: string, symbol: string): string {
   const safe = symbol.replace(/[^A-Z0-9._-]/gi, '_');
-  return path.join(CACHE_DIR, `${safe}.json`);
+  return path.join(dir, `${safe}.json`);
 }
 
 function readDiskCache(symbol: string): FundamentalsHistory | null {
-  try {
-    const file = cacheFile(symbol);
-    if (!fs.existsSync(file)) return null;
-    return JSON.parse(fs.readFileSync(file, 'utf8')) as FundamentalsHistory;
-  } catch {
-    return null;
+  let newest: FundamentalsHistory | null = null;
+  for (const dir of CACHE_DIRS) {
+    try {
+      const file = cacheFile(dir, symbol);
+      if (!fs.existsSync(file)) continue;
+      const data = JSON.parse(fs.readFileSync(file, 'utf8')) as FundamentalsHistory;
+      // Older formats used other share and price bases: never mix them in.
+      if (data?.version !== CACHE_VERSION) continue;
+      if (!newest || data.fetchedAt > newest.fetchedAt) newest = data;
+    } catch {
+      /* unreadable entry */
+    }
   }
+  return newest;
 }
 
 function writeDiskCache(data: FundamentalsHistory): void {
-  try {
-    if (!fs.existsSync(CACHE_DIR)) fs.mkdirSync(CACHE_DIR, { recursive: true });
-    fs.writeFileSync(cacheFile(data.symbol), JSON.stringify(data));
-  } catch {
-    /* non-fatal */
+  for (const dir of CACHE_DIRS) {
+    try {
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(cacheFile(dir, data.symbol), JSON.stringify(data));
+      return;
+    } catch {
+      /* try the next folder */
+    }
   }
 }
 
 function isFresh(data: FundamentalsHistory | null | undefined): boolean {
   if (!data || data.version !== CACHE_VERSION) return false;
-  const ttl = data.complete ? CACHE_TTL_MS : PARTIAL_TTL_MS;
+  const ttl = data.degraded ? 60_000 : data.complete ? CACHE_TTL_MS : PARTIAL_TTL_MS;
   return Date.now() - new Date(data.fetchedAt).getTime() < ttl;
 }
 
@@ -408,6 +430,8 @@ const YH_TYPES: Array<{ key: FieldKey; type: string; abs?: boolean }> = [
   { key: 'totalDebt', type: 'TotalDebt' },
   { key: 'inventory', type: 'Inventory' },
   { key: 'sharesOutstanding', type: 'DilutedAverageShares' },
+  // Yahoo stopped serving average share counts; the period-end count still comes.
+  { key: 'sharesOutstanding', type: 'OrdinarySharesNumber' },
 ];
 
 interface YahooResult {
@@ -417,7 +441,11 @@ interface YahooResult {
   anyOk: boolean;
 }
 
-async function fetchYahoo(symbol: string): Promise<YahooResult> {
+/** Share classes are written with a dash on Yahoo (BRK.B → BRK-B). */
+const yahooSymbol = (symbol: string): string => symbol.replace(/\.([A-Z])$/, '-$1');
+
+async function fetchYahoo(symbolRaw: string): Promise<YahooResult> {
+  const symbol = yahooSymbol(symbolRaw);
   const annual: PointMap = new Map();
   const quarterly: PointMap = new Map();
   let currency: string | null = null;
@@ -464,18 +492,23 @@ async function fetchYahoo(symbol: string): Promise<YahooResult> {
 }
 
 // ── Historical monthly prices (for valuation metrics) ───────────────────────
-// Alpha Vantage fundamentals (EPS, shares outstanding) are retroactively
-// split-adjusted, so the split-adjusted Yahoo closes are directly consistent.
+// Closes are split-adjusted, like the per-share figures of the statements.
 
 interface PriceHistory {
   closes: Array<{ ts: number; close: number }>;
+  splits: SplitEvent[];
+  currency: string | null;
+  name: string | null;
+  exchange: string | null;
 }
 
 async function fetchMonthlyPrices(symbol: string): Promise<PriceHistory | null> {
   try {
+    // An explicit period is required: with range=max Yahoo ignores the interval
+    // and answers with three-month bars.
     const url =
-      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}` +
-      `?range=max&interval=1mo`;
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol(symbol))}` +
+      `?period1=0&period2=${Math.floor(Date.now() / 1000)}&interval=1mo&events=split`;
     const res = await fetch(url, {
       headers: { 'User-Agent': 'Mozilla/5.0 (compatible; EconopulseBot/1.0)' },
       cache: 'no-store',
@@ -493,25 +526,46 @@ async function fetchMonthlyPrices(symbol: string): Promise<PriceHistory | null> 
       const c = closesRaw[i];
       if (typeof c === 'number' && Number.isFinite(c)) closes.push({ ts: timestamps[i] * 1000, close: c });
     }
-    return closes.length ? { closes } : null;
+    const splits: SplitEvent[] = [];
+    for (const ev of Object.values(result?.events?.splits || {}) as Array<{ date?: number; numerator?: number; denominator?: number }>) {
+      const ratio = Number(ev?.numerator) / Number(ev?.denominator);
+      if (ev?.date && Number.isFinite(ratio) && ratio > 0 && ratio !== 1) splits.push({ ts: ev.date * 1000, ratio });
+    }
+    const meta = result?.meta || {};
+    return closes.length
+      ? {
+          closes,
+          splits,
+          currency: typeof meta.currency === 'string' ? meta.currency.toUpperCase() : null,
+          name: meta.longName || meta.shortName || null,
+          exchange: meta.fullExchangeName || meta.exchangeName || null,
+        }
+      : null;
   } catch {
     return null;
   }
 }
 
-const PRICE_MATCH_WINDOW_MS = 60 * 24 * 60 * 60 * 1000; // ±60 days
+const PRICE_MATCH_WINDOW_MS = 45 * 24 * 60 * 60 * 1000;
 
+// Each monthly bar is stamped at the start of its month and closes at its end,
+// so a period takes the last bar that opened on or before the period's end.
 function attachPrices(points: FundamentalPoint[], prices: PriceHistory | null): void {
   if (!prices?.closes.length) return;
+  const closes = prices.closes;
   for (const p of points) {
-    const target = Date.parse(p.date);
+    const target = Date.parse(`${p.date}T23:59:59Z`);
     if (!Number.isFinite(target)) continue;
-    let best: { ts: number; close: number } | null = null;
-    for (const c of prices.closes) {
-      if (!best || Math.abs(c.ts - target) < Math.abs(best.ts - target)) best = c;
+    let lo = 0;
+    let hi = closes.length - 1;
+    if (closes[0].ts > target) continue;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (closes[mid].ts <= target) lo = mid;
+      else hi = mid - 1;
     }
-    if (!best || Math.abs(best.ts - target) > PRICE_MATCH_WINDOW_MS) continue;
-    p.price = best.close;
+    if (target - closes[lo].ts > PRICE_MATCH_WINDOW_MS) continue;
+    p.price = closes[lo].close;
   }
 }
 
@@ -544,6 +598,10 @@ function buildTtm(quarterly: FundamentalPoint[]): FundamentalPoint[] {
   const out: FundamentalPoint[] = [];
   for (let i = 3; i < quarterly.length; i++) {
     const window = quarterly.slice(i - 3, i + 1);
+    // Four consecutive quarters span nine months end to end; a gap in the
+    // series would otherwise add up quarters of different years.
+    const spanDays = (Date.parse(window[3].date) - Date.parse(window[0].date)) / 86_400_000;
+    if (!(spanDays > 235 && spanDays < 310)) continue;
     const point = emptyPoint(quarterly[i].date);
     for (const k of FLOW_FIELDS) {
       if (window.every((q) => q[k] != null)) {
@@ -562,8 +620,8 @@ function buildTtm(quarterly: FundamentalPoint[]): FundamentalPoint[] {
 
 /**
  * Get full historical fundamentals for a symbol (income, balance sheet, cash flow, EPS).
- * Serves from cache (memory → disk, 24h TTL); otherwise merges EODHD (primary, ~30y),
- * Alpha Vantage, Yahoo and any stale cached data, field by field.
+ * Serves from cache (memory → disk, 24h TTL); otherwise merges SEC filings (primary),
+ * EODHD, Alpha Vantage, Yahoo and any cached copy, field by field.
  */
 export async function getFundamentalsHistory(symbolRaw: string): Promise<FundamentalsHistory | null> {
   const symbol = symbolRaw.trim().toUpperCase();
@@ -578,22 +636,44 @@ export async function getFundamentalsHistory(symbolRaw: string): Promise<Fundame
     return disk;
   }
 
-  const [eod, prices] = await Promise.all([fetchEodhd(symbol), fetchMonthlyPrices(symbol)]);
-  // Alpha Vantage / Yahoo only fill whatever EODHD couldn't provide.
-  const av = eod.complete
-    ? { annual: new Map() as PointMap, quarterly: new Map() as PointMap, currency: null, complete: false, anyOk: false }
-    : await fetchAlphaVantage(symbol);
-  const yh = eod.complete || av.complete ? null : await fetchYahoo(symbol);
+  const none = { annual: new Map() as PointMap, quarterly: new Map() as PointMap, currency: null, complete: false, anyOk: false };
+  // Prices first: their split history restates the per-share figures of the filings.
+  const [prices, yh] = await Promise.all([fetchMonthlyPrices(symbol), fetchYahoo(symbol)]);
+  const sec = await fetchSecFundamentals(symbol, prices?.splits || []);
+  // The paid-tier providers are only asked when the filings left real holes.
+  const eod = sec.complete ? none : await fetchEodhd(symbol);
+  const av = sec.complete || eod.complete ? none : await fetchAlphaVantage(symbol);
 
   const annual: PointMap = new Map();
   const quarterly: PointMap = new Map();
+  // Providers date the same fiscal period a few days apart (actual day vs.
+  // month end): a point joins the existing one within five weeks of it.
+  const fillNear = (map: PointMap, p: FundamentalPoint, skip: FieldKey[]) => {
+    const at = Date.parse(p.date);
+    let date = p.date;
+    if (!map.has(date)) {
+      for (const key of map.keys()) {
+        if (Math.abs(Date.parse(key) - at) <= 35 * 86_400_000) { date = key; break; }
+      }
+    }
+    const values: Partial<Record<FieldKey, number | null>> = { ...p };
+    delete (values as { date?: string }).date;
+    for (const k of skip) delete values[k];
+    fill(map, date, values);
+  };
+  // Per-share figures are only comparable on one share basis, so once the
+  // filings supply them no other provider's are mixed in.
+  const secHas = (k: FieldKey) => Array.from(sec.annual.values()).filter((v) => v[k] != null).length >= 3;
+  const skip: FieldKey[] = (['eps', 'sharesOutstanding'] as FieldKey[]).filter(secHas);
   const mergeFrom = (src: { annual: Iterable<FundamentalPoint>; quarterly: Iterable<FundamentalPoint> }) => {
-    for (const p of src.annual) fill(annual, p.date, p);
-    for (const p of src.quarterly) fill(quarterly, p.date, p);
+    for (const p of src.annual) fillNear(annual, p, skip);
+    for (const p of src.quarterly) fillNear(quarterly, p, skip);
   };
 
-  // Priority: EODHD → Alpha Vantage → Yahoo → stale cache (keeps long histories
-  // alive across rate-limited days and cache-format upgrades).
+  // Priority: SEC filings → EODHD → Alpha Vantage → Yahoo → cached copy (keeps
+  // long histories alive across rate-limited days).
+  for (const [date, values] of sec.annual) fill(annual, date, values);
+  for (const [date, values] of sec.quarterly) fill(quarterly, date, values);
   mergeFrom({ annual: eod.annual.values(), quarterly: eod.quarterly.values() });
   mergeFrom({ annual: av.annual.values(), quarterly: av.quarterly.values() });
   if (yh) mergeFrom({ annual: yh.annual.values(), quarterly: yh.quarterly.values() });
@@ -601,14 +681,31 @@ export async function getFundamentalsHistory(symbolRaw: string): Promise<Fundame
 
   if (!annual.size && !quarterly.size) return null;
 
-  const sortPoints = (m: PointMap) => Array.from(m.values()).sort((a, b) => a.date.localeCompare(b.date));
+  // A period nobody reported a single figure for is not a period.
+  const sortPoints = (m: PointMap) =>
+    Array.from(m.values())
+      .filter((p) => ALL_FIELDS.some((k) => k !== 'price' && p[k] != null))
+      .sort((a, b) => a.date.localeCompare(b.date));
   const annualArr = filterAnnualOutliers(sortPoints(annual));
   const quarterlyArr = sortPoints(quarterly);
-  // Attach as-traded prices before TTM so TTM rows inherit the latest quarter price.
-  attachPrices(annualArr, prices);
-  attachPrices(quarterlyArr, prices);
+  // No reported EPS (Yahoo-only symbols): earnings over the share count.
+  for (const p of [...annualArr, ...quarterlyArr]) {
+    if (p.eps == null && p.netIncome != null && p.sharesOutstanding != null && p.sharesOutstanding > 0) {
+      p.eps = p.netIncome / p.sharesOutstanding;
+    }
+  }
+  const currency = sec.currency || eod.currency || av.currency || yh?.currency || disk?.currency || 'USD';
+  // A share price in another currency than the statements (ADRs, foreign
+  // filers) cannot be divided by them: such symbols get no valuation metrics.
+  const priceCurrency = prices?.currency && prices.currency !== currency.toUpperCase() ? prices.currency : null;
+  // Attach prices before TTM so TTM rows inherit the latest quarter price.
+  if (!priceCurrency) {
+    attachPrices(annualArr, prices);
+    attachPrices(quarterlyArr, prices);
+  }
 
   const sources: string[] = [];
+  if (sec.anyOk) sources.push('sec');
   if (eod.anyOk) sources.push('eodhd');
   if (av.anyOk) sources.push('alphavantage');
   if (yh?.anyOk) sources.push('yahoo');
@@ -617,18 +714,23 @@ export async function getFundamentalsHistory(symbolRaw: string): Promise<Fundame
   const result: FundamentalsHistory = {
     version: CACHE_VERSION,
     symbol,
-    currency: eod.currency || av.currency || yh?.currency || disk?.currency || 'USD',
+    name: prices?.name || sec.name || disk?.name || null,
+    exchange: prices?.exchange || disk?.exchange || null,
+    currency,
+    priceCurrency,
     source: sources.join('+'),
-    complete: eod.complete || av.complete,
+    complete: sec.complete || eod.complete || av.complete,
     annual: annualArr,
     quarterly: quarterlyArr,
     ttm: buildTtm(quarterlyArr),
     fetchedAt: new Date().toISOString(),
+    degraded: sec.failed || !prices || undefined,
   };
 
   memCache.set(symbol, result);
+  if (result.degraded) return result;
   // Only persist when live data arrived, so a rate-limited day can't shorten the TTL
   // window with cache-only content.
-  if (eod.anyOk || av.anyOk || yh?.anyOk) writeDiskCache(result);
+  if (sec.anyOk || eod.anyOk || av.anyOk || yh?.anyOk) writeDiskCache(result);
   return result;
 }

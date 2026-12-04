@@ -4,7 +4,7 @@ export const maxDuration = 60;
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getClientIp, rateLimit, rateLimitHeaders } from '@/lib/rate-limit';
-import { getValueScreener, SCREEN_CRITERIA } from '@/lib/value-screener';
+import { getValueScreener } from '@/lib/value-screener';
 
 export async function GET(req: NextRequest) {
   const ip = getClientIp(req as unknown as Request);
@@ -22,7 +22,7 @@ export async function GET(req: NextRequest) {
       );
     }
     return NextResponse.json(
-      { ok: true, criteria: SCREEN_CRITERIA, ...data },
+      { ok: true, ...data },
       { headers: { ...rateLimitHeaders(rl), 'Cache-Control': 'public, max-age=0, s-maxage=3600' } }
     );
   } catch {

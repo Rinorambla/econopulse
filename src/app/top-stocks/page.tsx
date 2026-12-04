@@ -1,6 +1,6 @@
 'use client';
 
-// Top Stocks — Medium/Long Term: 12-criteria value & quality screen.
+// Top Stocks: medium/long-term value & quality selection.
 import dynamic from 'next/dynamic';
 import TerminalShell from '@/components/TerminalShell';
 import RequirePlan from '@/components/RequirePlan';

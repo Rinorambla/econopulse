@@ -1,8 +1,8 @@
 'use client';
 
-// Fundamental Chart — stockanalysis.com-style: 65 indicators (valuation, income statement,
-// cash flow, balance sheet, margins, per-share, ratios), annual/quarterly/TTM, YoY growth,
-// data labels, normalized comparison and saved charts. Data from /api/fundamental-history.
+// Fundamental Chart: 65 indicators (valuation, income statement, cash flow, balance
+// sheet, margins, per-share, ratios), annual/quarterly/TTM, YoY growth, data labels,
+// normalized comparison and saved charts. Data from /api/fundamental-history.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { saveNodeAsPng } from '@/lib/save-image';
 import {
@@ -33,7 +33,11 @@ interface ApiResponse {
   ok: boolean;
   error?: string;
   symbol?: string;
+  name?: string | null;
+  exchange?: string | null;
   currency?: string;
+  /** Set when the shares trade in another currency than the statements. */
+  priceCurrency?: string | null;
   source?: string;
   annual?: FundamentalPoint[];
   quarterly?: FundamentalPoint[];
@@ -59,9 +63,8 @@ const fcfOf = (p: FundamentalPoint): number | null => {
   const capex = n(p, 'capex');
   return ocf != null && capex != null ? ocf - capex : null;
 };
-// Annualize flow values so quarterly valuation ratios stay comparable.
-const ann = (v: number | null, period: PeriodKey): number | null =>
-  v == null ? null : period === 'quarterly' ? v * 4 : v;
+// A ratio is only meaningful over a positive base (no P/E on a loss, no ROE on negative equity).
+const pos = (v: number | null): number | null => (v != null && v > 0 ? v : null);
 const mcapOf = (p: FundamentalPoint): number | null => {
   const price = n(p, 'price');
   const shares = n(p, 'sharesOutstanding');
@@ -78,23 +81,28 @@ interface MetricDef {
   label: string;
   group: string;
   kind: Kind;
-  compute: (p: FundamentalPoint, period: PeriodKey) => number | null;
+  /**
+   * Relates a full year of results to a price or a balance: on the quarterly
+   * view it is computed on the trailing twelve months, not on one quarter.
+   */
+  trailing?: boolean;
+  compute: (p: FundamentalPoint) => number | null;
 }
 
 const METRICS: MetricDef[] = [
-  // Valuation (price-based; quarterly flows annualized)
+  // Valuation (price at the end of each period)
   { key: 'marketCap', label: 'Market Cap', group: 'Valuation', kind: 'currency', compute: mcapOf },
   { key: 'enterpriseValue', label: 'Enterprise Value', group: 'Valuation', kind: 'currency', compute: evOf },
-  { key: 'peRatio', label: 'P/E Ratio', group: 'Valuation', kind: 'ratio', compute: (p, period) => div(n(p, 'price'), ann(n(p, 'eps'), period)) },
-  { key: 'psRatio', label: 'P/S Ratio', group: 'Valuation', kind: 'ratio', compute: (p, period) => div(mcapOf(p), ann(n(p, 'revenue'), period)) },
-  { key: 'pbRatio', label: 'P/B Ratio', group: 'Valuation', kind: 'ratio', compute: (p) => div(mcapOf(p), n(p, 'equity')) },
-  { key: 'pFcfRatio', label: 'P/FCF Ratio', group: 'Valuation', kind: 'ratio', compute: (p, period) => div(mcapOf(p), ann(fcfOf(p), period)) },
-  { key: 'pOcfRatio', label: 'P/OCF Ratio', group: 'Valuation', kind: 'ratio', compute: (p, period) => div(mcapOf(p), ann(n(p, 'operatingCashFlow'), period)) },
-  { key: 'evEbitda', label: 'EV / EBITDA', group: 'Valuation', kind: 'ratio', compute: (p, period) => div(evOf(p), ann(n(p, 'ebitda'), period)) },
-  { key: 'evSales', label: 'EV / Sales', group: 'Valuation', kind: 'ratio', compute: (p, period) => div(evOf(p), ann(n(p, 'revenue'), period)) },
-  { key: 'earningsYield', label: 'Earnings Yield', group: 'Valuation', kind: 'percent', compute: (p, period) => pct(ann(n(p, 'eps'), period), n(p, 'price')) },
-  { key: 'fcfYield', label: 'FCF Yield', group: 'Valuation', kind: 'percent', compute: (p, period) => pct(ann(fcfOf(p), period), mcapOf(p)) },
-  { key: 'dividendYield', label: 'Dividend Yield', group: 'Valuation', kind: 'percent', compute: (p, period) => pct(ann(n(p, 'dividendsPaid'), period), mcapOf(p)) },
+  { key: 'peRatio', label: 'P/E Ratio', group: 'Valuation', kind: 'ratio', trailing: true, compute: (p) => div(n(p, 'price'), pos(n(p, 'eps'))) },
+  { key: 'psRatio', label: 'P/S Ratio', group: 'Valuation', kind: 'ratio', trailing: true, compute: (p) => div(mcapOf(p), pos(n(p, 'revenue'))) },
+  { key: 'pbRatio', label: 'P/B Ratio', group: 'Valuation', kind: 'ratio', compute: (p) => div(mcapOf(p), pos(n(p, 'equity'))) },
+  { key: 'pFcfRatio', label: 'P/FCF Ratio', group: 'Valuation', kind: 'ratio', trailing: true, compute: (p) => div(mcapOf(p), pos(fcfOf(p))) },
+  { key: 'pOcfRatio', label: 'P/OCF Ratio', group: 'Valuation', kind: 'ratio', trailing: true, compute: (p) => div(mcapOf(p), pos(n(p, 'operatingCashFlow'))) },
+  { key: 'evEbitda', label: 'EV / EBITDA', group: 'Valuation', kind: 'ratio', trailing: true, compute: (p) => div(evOf(p), pos(n(p, 'ebitda'))) },
+  { key: 'evSales', label: 'EV / Sales', group: 'Valuation', kind: 'ratio', trailing: true, compute: (p) => div(evOf(p), pos(n(p, 'revenue'))) },
+  { key: 'earningsYield', label: 'Earnings Yield', group: 'Valuation', kind: 'percent', trailing: true, compute: (p) => pct(n(p, 'eps'), n(p, 'price')) },
+  { key: 'fcfYield', label: 'FCF Yield', group: 'Valuation', kind: 'percent', trailing: true, compute: (p) => pct(fcfOf(p), mcapOf(p)) },
+  { key: 'dividendYield', label: 'Dividend Yield', group: 'Valuation', kind: 'percent', trailing: true, compute: (p) => pct(n(p, 'dividendsPaid'), mcapOf(p)) },
   // Income statement
   { key: 'revenue', label: 'Revenue', group: 'Income Statement', kind: 'currency', compute: (p) => n(p, 'revenue') },
   { key: 'grossProfit', label: 'Gross Profit', group: 'Income Statement', kind: 'currency', compute: (p) => n(p, 'grossProfit') },
@@ -143,18 +151,18 @@ const METRICS: MetricDef[] = [
   { key: 'cashPerShare', label: 'Cash / Share', group: 'Per Share', kind: 'currency2', compute: (p) => div(n(p, 'cash'), n(p, 'sharesOutstanding')) },
   { key: 'dividendsPerShare', label: 'Dividends / Share', group: 'Per Share', kind: 'currency2', compute: (p) => div(n(p, 'dividendsPaid'), n(p, 'sharesOutstanding')) },
   // Ratios
-  { key: 'roe', label: 'Return on Equity', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'netIncome'), n(p, 'equity')) },
-  { key: 'roa', label: 'Return on Assets', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'netIncome'), n(p, 'totalAssets')) },
-  { key: 'debtToEquity', label: 'Debt / Equity', group: 'Ratios', kind: 'ratio', compute: (p) => div(n(p, 'totalDebt'), n(p, 'equity')) },
+  { key: 'roe', label: 'Return on Equity', group: 'Ratios', kind: 'percent', trailing: true, compute: (p) => pct(n(p, 'netIncome'), pos(n(p, 'equity'))) },
+  { key: 'roa', label: 'Return on Assets', group: 'Ratios', kind: 'percent', trailing: true, compute: (p) => pct(n(p, 'netIncome'), pos(n(p, 'totalAssets'))) },
+  { key: 'debtToEquity', label: 'Debt / Equity', group: 'Ratios', kind: 'ratio', compute: (p) => div(n(p, 'totalDebt'), pos(n(p, 'equity'))) },
   { key: 'liabilitiesToAssets', label: 'Liabilities / Assets', group: 'Ratios', kind: 'ratio', compute: (p) => div(n(p, 'totalLiabilities'), n(p, 'totalAssets')) },
   { key: 'equityRatio', label: 'Equity / Assets', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'equity'), n(p, 'totalAssets')) },
-  { key: 'payoutRatio', label: 'Payout Ratio', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'dividendsPaid'), n(p, 'netIncome')) },
-  { key: 'effectiveTaxRate', label: 'Effective Tax Rate', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'incomeTax'), n(p, 'pretaxIncome')) },
+  { key: 'payoutRatio', label: 'Payout Ratio', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'dividendsPaid'), pos(n(p, 'netIncome'))) },
+  { key: 'effectiveTaxRate', label: 'Effective Tax Rate', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'incomeTax'), pos(n(p, 'pretaxIncome'))) },
   { key: 'rdToRevenue', label: 'R&D % of Revenue', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'researchAndDevelopment'), n(p, 'revenue')) },
   { key: 'sgaToRevenue', label: 'SG&A % of Revenue', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'sga'), n(p, 'revenue')) },
   { key: 'capexToRevenue', label: 'CapEx % of Revenue', group: 'Ratios', kind: 'percent', compute: (p) => pct(n(p, 'capex'), n(p, 'revenue')) },
-  { key: 'interestCoverage', label: 'Interest Coverage', group: 'Ratios', kind: 'ratio', compute: (p) => div(n(p, 'ebit'), n(p, 'interestExpense')) },
-  { key: 'netDebtToEbitda', label: 'Net Debt / EBITDA', group: 'Ratios', kind: 'ratio', compute: (p) => { const d = n(p, 'totalDebt'); const c = n(p, 'cash'); return d != null && c != null ? div(d - c, n(p, 'ebitda')) : null; } },
+  { key: 'interestCoverage', label: 'Interest Coverage', group: 'Ratios', kind: 'ratio', compute: (p) => div(n(p, 'ebit'), pos(n(p, 'interestExpense'))) },
+  { key: 'netDebtToEbitda', label: 'Net Debt / EBITDA', group: 'Ratios', kind: 'ratio', trailing: true, compute: (p) => { const d = n(p, 'totalDebt'); const c = n(p, 'cash'); return d != null && c != null ? div(d - c, pos(n(p, 'ebitda'))) : null; } },
 ];
 
 const METRIC_GROUPS = ['Valuation', 'Income Statement', 'Margins', 'Cash Flow', 'Balance Sheet', 'Per Share', 'Ratios'];
@@ -220,38 +228,49 @@ interface SeriesRow {
   growth: number | null;
 }
 
+/** Metrics that divide by, or multiply, the share price. */
+const PRICE_METRICS = new Set(['marketCap', 'enterpriseValue', 'peRatio', 'psRatio', 'pbRatio', 'pFcfRatio', 'pOcfRatio', 'evEbitda', 'evSales', 'earningsYield', 'fcfYield', 'dividendYield']);
+
 function buildSeries(
   data: ApiResponse | undefined,
   metric: MetricDef,
   period: PeriodKey,
   range: RangeKey
 ): SeriesRow[] {
-  const series: FundamentalPoint[] = (data?.[period] as FundamentalPoint[]) || [];
-  const offset = period === 'annual' ? 1 : 4; // YoY comparison distance
+  // The quarterly view of a trailing metric reads the trailing-twelve-month rows.
+  const source: PeriodKey = metric.trailing && period === 'quarterly' ? 'ttm' : period;
+  const series: FundamentalPoint[] = (data?.[source] as FundamentalPoint[]) || [];
+  const values = series.map((p) => metric.compute(p));
+  // Year-over-year looks up the same fiscal month one year earlier, so a
+  // missing period never shifts the comparison.
+  const byMonth = new Map<string, number | null>();
+  series.forEach((p, i) => byMonth.set(p.date.slice(0, 7), values[i]));
   const all: SeriesRow[] = series.map((p, i) => {
-    const value = metric.compute(p, period);
-    const prevPoint = i >= offset ? series[i - offset] : null;
-    const prev = prevPoint ? metric.compute(prevPoint, period) : null;
-    let growth: number | null = null;
-    if (value != null && prev != null && prev !== 0) {
-      growth = ((value - prev) / Math.abs(prev)) * 100;
-    }
+    const value = values[i];
+    const prev = byMonth.get(`${Number(p.date.slice(0, 4)) - 1}${p.date.slice(4, 7)}`) ?? null;
     return {
       date: p.date,
       ts: new Date(p.date).getTime(),
       label: fmtPeriodLabel(p.date, period),
       value,
-      growth,
+      growth: value != null && prev != null && prev !== 0 ? ((value - prev) / Math.abs(prev)) * 100 : null,
     };
   });
-  const filtered = all.filter((r) => r.value != null);
-  if (range === 'MAX' || !filtered.length) return filtered;
+  // Periods without a figure are kept between the first and the last reported
+  // one: the time axis stays continuous and the gap shows as a gap.
+  const first = all.findIndex((r) => r.value != null);
+  if (first < 0) return [];
+  let last = all.length - 1;
+  while (all[last].value == null) last--;
+  const rows = all.slice(first, last + 1);
+  if (range === 'MAX') return rows;
   const years = Number(range.replace('Y', ''));
-  const last = new Date(filtered[filtered.length - 1].date);
-  const cutoff = new Date(last);
+  const cutoff = new Date(rows[rows.length - 1].date);
   cutoff.setFullYear(cutoff.getFullYear() - years);
   const cutoffStr = cutoff.toISOString().slice(0, 10);
-  return filtered.filter((r) => r.date > cutoffStr);
+  const visible = rows.filter((r) => r.date > cutoffStr);
+  const lead = visible.findIndex((r) => r.value != null);
+  return lead > 0 ? visible.slice(lead) : visible;
 }
 
 // ── Tooltips ──────────────────────────────────────────────────────────────────
@@ -272,7 +291,7 @@ function SingleTooltip({
   return (
     <div className="rounded-lg border border-white/15 bg-slate-900/95 px-3 py-2 text-xs shadow-xl">
       <div className="mb-1 font-semibold text-white">
-        {row.label} <span className="text-white/40">({row.date})</span>
+        {row.label} <span className="font-normal text-white/40">period to {row.date}</span>
       </div>
       {row.value != null && (
         <div className="text-blue-300">
@@ -527,6 +546,23 @@ export default function FundamentalChart({
   }, [compareMode, rows, dataMap, symbols, metric]);
 
   const firstError = symbols.map((s) => errors[s]).find(Boolean);
+  const primary = dataMap[symbols[0]];
+  const currencies = Array.from(new Set(activeSymbols.map((s) => dataMap[s]?.currency || 'USD')));
+  // Why a chart can be empty, said plainly.
+  const emptyReason = (): string => {
+    const foreign = activeSymbols.find((s) => dataMap[s]?.priceCurrency);
+    if (PRICE_METRICS.has(metric.key) && foreign) {
+      const d = dataMap[foreign];
+      return `${metric.label} is not available for ${foreign}: its statements are in ${d?.currency} while the shares trade in ${d?.priceCurrency}.`;
+    }
+    return `${activeSymbols.join(', ')} ${activeSymbols.length > 1 ? 'do' : 'does'} not report ${metric.label} for this period.`;
+  };
+  const sourceLabel = (src?: string): string => {
+    const parts = (src || '').split('+');
+    if (parts.includes('sec')) return 'SEC filings (10-K, 10-Q, 20-F)';
+    if (parts.includes('eodhd') || parts.includes('alphavantage')) return 'company filings';
+    return 'Yahoo Finance';
+  };
   const hasNegativeGrowth = rows.some((r) => (r.growth ?? 0) < 0);
   const hasNegativeValue = rows.some((r) => (r.value ?? 0) < 0);
 
@@ -562,6 +598,23 @@ export default function FundamentalChart({
             </div>
           </div>
           <div className="text-[11px] font-bold text-blue-300">econopulse.ai/fundamentals</div>
+        </div>
+      )}
+      {/* Company identity */}
+      {activeSymbols.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+          {activeSymbols.map((sym, i) => {
+            const d = dataMap[sym];
+            return (
+              <div key={sym} className="flex min-w-0 items-baseline gap-2">
+                {compareMode && <span className="h-2 w-2 shrink-0 self-center rounded-full" style={{ background: SERIES_COLORS[i % SERIES_COLORS.length] }} />}
+                <span className={`truncate font-bold text-white ${compareMode ? 'text-sm' : 'text-base'}`}>{d?.name || sym}</span>
+                <span className="shrink-0 text-xs text-white/45">
+                  {sym}{d?.exchange ? ` · ${d.exchange}` : ''}
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
       {/* Controls */}
@@ -639,7 +692,7 @@ export default function FundamentalChart({
           disabled={exporting}
           title="Download this chart as a PNG image (save to phone or PC)"
         >
-          {exporting ? 'Saving…' : '⬇ Save Image'}
+          {exporting ? 'Saving…' : 'Save image'}
         </button>
         <button
           type="button"
@@ -647,7 +700,7 @@ export default function FundamentalChart({
           onClick={saveCurrentChart}
           title="Bookmark current chart configuration"
         >
-          ★ Bookmark
+          Bookmark
         </button>
       </div>
 
@@ -682,7 +735,7 @@ export default function FundamentalChart({
           <div className="rounded-lg bg-white/5 px-3 py-1.5 text-xs">
             <span className="text-white/50">{metric.label} ({stats.latest.label}): </span>
             <span className="font-bold text-white">
-              {stats.latest.value != null ? fmtValue(stats.latest.value, metric.kind, currency) : '—'}
+              {stats.latest.value != null ? fmtValue(stats.latest.value, metric.kind, currency) : ''}
             </span>
           </div>
           {stats.latest.growth != null && (
@@ -737,8 +790,8 @@ export default function FundamentalChart({
           </div>
         ) : compareMode ? (
           !compareRows.length ? (
-            <div className="flex h-full items-center justify-center text-sm text-white/50">
-              No {metric.label} data for this period.
+            <div className="flex h-full items-center justify-center px-6 text-center text-sm text-white/50">
+              {emptyReason()}
             </div>
           ) : (
             <ResponsiveContainer width="100%" height="100%">
@@ -794,8 +847,8 @@ export default function FundamentalChart({
             </ResponsiveContainer>
           )
         ) : !rows.length ? (
-          <div className="flex h-full items-center justify-center text-sm text-white/50">
-            No {metric.label} data available for this period.
+          <div className="flex h-full items-center justify-center px-6 text-center text-sm text-white/50">
+            {emptyReason()}
           </div>
         ) : (
           <ResponsiveContainer width="100%" height="100%">
@@ -842,7 +895,7 @@ export default function FundamentalChart({
               {showGrowth && hasNegativeGrowth && (
                 <ReferenceLine yAxisId="growth" y={0} stroke="rgba(245,158,11,0.35)" strokeDasharray="4 4" />
               )}
-              <Bar yAxisId="value" dataKey="value" name={metric.label} radius={[3, 3, 0, 0]} maxBarSize={44} isAnimationActive={!exporting}>
+              <Bar yAxisId="value" dataKey="value" name={metric.label} fill="#3b82f6" radius={[3, 3, 0, 0]} maxBarSize={44} isAnimationActive={!exporting}>
                 {rows.map((r) => (
                   <Cell key={r.date} fill={(r.value ?? 0) >= 0 ? '#3b82f6' : '#ef4444'} />
                 ))}
@@ -865,7 +918,7 @@ export default function FundamentalChart({
                   stroke="#f59e0b"
                   strokeWidth={2}
                   dot={rows.length <= 24 ? { r: 3, fill: '#f59e0b', strokeWidth: 0 } : false}
-                  connectNulls
+                  connectNulls={false}
                   isAnimationActive={!exporting}
                 />
               )}
@@ -875,9 +928,24 @@ export default function FundamentalChart({
       </div>
 
       {!loading && activeSymbols.length > 0 && (
-        <p className="mt-2 text-right text-[10px] text-white/30">
-          Powered by EconoPulse.ai · fiscal periods · {currency}
-        </p>
+        <div className="mt-2 flex flex-wrap items-start justify-between gap-x-4 gap-y-1 text-[10px] text-white/35">
+          <div className="space-y-0.5">
+            {metric.trailing && period === 'quarterly' && (
+              <p>{metric.label} is shown on trailing-twelve-month results at each quarter end.</p>
+            )}
+            {compareMode && currencies.length > 1 && !showGrowth && !normalize && (metric.kind === 'currency' || metric.kind === 'currency2') && (
+              <p className="text-amber-300/80">
+                These companies report in different currencies ({currencies.join(', ')}): compare growth or normalized values.
+              </p>
+            )}
+            {!compareMode && primary && !(primary.source || '').includes('sec') && (primary.annual?.length || 0) <= 5 && (
+              <p>History for this listing is limited to the last {primary.annual?.length} fiscal years.</p>
+            )}
+          </div>
+          <p className="ml-auto text-right">
+            Source: {Array.from(new Set(activeSymbols.map((s) => sourceLabel(dataMap[s]?.source)))).join(' · ')} · fiscal periods · {currencies.join(' / ')}
+          </p>
+        </div>
       )}
     </div>
   );

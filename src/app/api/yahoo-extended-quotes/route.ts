@@ -15,6 +15,10 @@ type OutRow = {
   preMarketChangePercent?: number | null;
   postMarketPrice?: number | null;
   postMarketChangePercent?: number | null;
+  /** Epoch seconds of the last trade in each session. */
+  regularMarketTime?: number | null;
+  preMarketTime?: number | null;
+  postMarketTime?: number | null;
   shortName?: string | null;
   longName?: string | null;
   regularMarketVolume?: number | null;
@@ -99,6 +103,9 @@ export async function GET(req: NextRequest) {
       preMarketChangePercent: r.preMarketChangePercent ?? null,
       postMarketPrice: r.postMarketPrice ?? null,
       postMarketChangePercent: r.postMarketChangePercent ?? null,
+      regularMarketTime: r.regularMarketTime ?? null,
+      preMarketTime: r.preMarketTime ?? null,
+      postMarketTime: r.postMarketTime ?? null,
       shortName: r.shortName ?? null,
       longName: r.longName ?? null,
       regularMarketVolume: r.regularMarketVolume ?? null,

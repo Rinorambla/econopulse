@@ -1717,14 +1717,18 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
         const j = await res.json()
         const q = (j?.data || [])[0]
         if (cancel || !q) return
+        // Outside regular hours show the most recent extended-hours trade. The
+        // after-hours quote stays up overnight and over the weekend, until the
+        // next pre-market prints; while the market is open there is none.
         const st = String(q.marketState || '').toUpperCase()
-        if (st.includes('PRE') && q.preMarketPrice != null) {
-          setExtSession({ label: 'Pre', price: q.preMarketPrice, pct: q.preMarketChangePercent ?? null })
-        } else if (st.includes('POST') && q.postMarketPrice != null) {
-          setExtSession({ label: 'After', price: q.postMarketPrice, pct: q.postMarketChangePercent ?? null })
-        } else {
-          setExtSession(null)
-        }
+        const regularAt = Number(q.regularMarketTime) || 0
+        const quotes: { label: 'Pre' | 'After'; price: number; pct: number | null; at: number }[] = []
+        if (q.preMarketPrice != null) quotes.push({ label: 'Pre', price: q.preMarketPrice, pct: q.preMarketChangePercent ?? null, at: Number(q.preMarketTime) || 0 })
+        if (q.postMarketPrice != null) quotes.push({ label: 'After', price: q.postMarketPrice, pct: q.postMarketChangePercent ?? null, at: Number(q.postMarketTime) || 0 })
+        const fresh = quotes.filter(x => !x.at || !regularAt || x.at >= regularAt).sort((a, b) => b.at - a.at)
+        // Without timestamps the session decides: pre-market before the open, after-hours otherwise.
+        const pick = fresh.find(x => x.at > 0) || fresh.find(x => x.label === (st === 'PRE' ? 'Pre' : 'After')) || fresh[0]
+        setExtSession(st === 'REGULAR' || !pick ? null : { label: pick.label, price: pick.price, pct: pick.pct })
       } catch { /* keep previous */ }
     }
     load()
@@ -1863,6 +1867,10 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     extHoursRef.current = !!v && !/^(FRED|DBN):/.test(v) && !/[/^=.]/.test(v) && !/-USD$/.test(v)
   }, [symbol])
   const earningsRef = useRef(earningsMarks); useEffect(() => { earningsRef.current = earningsMarks }, [earningsMarks])
+  const extSessionRef = useRef(extSession); extSessionRef.current = extSession
+  // Session of each bar ('pre' | 'post' | '' regular), keyed by bar time: the
+  // overlay repaints on every pan and time-zone formatting is slow.
+  const sessionCacheRef = useRef(new Map<number, string>())
   const dividendsRef = useRef(dividendMarks); useEffect(() => { dividendsRef.current = dividendMarks }, [dividendMarks])
   const indicatorsRef = useRef(indicators); useEffect(() => { indicatorsRef.current = indicators }, [indicators])
   const themeRef = useRef(themeTokens); useEffect(() => { themeRef.current = themeTokens }, [themeTokens])
@@ -1987,7 +1995,8 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
           return Array.isArray(rw) ? rw : []
         }
         const subDaily = /(m|h)$/i.test(currentRange.interval)
-        const isIntraday = /m$/i.test(currentRange.interval)
+        // Extended hours on every sub-daily timeframe, hourly bars included.
+        const isIntraday = subDaily
         try {
           raw = await loadRaw(fetchRange, currentRange.interval, isIntraday)
         } catch (e) {
@@ -3258,14 +3267,18 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     // right edge, with the POC (point of control) and the 70% value area highlighted.
     const inds = indicatorsRef.current
     const allBars = barsRef.current
+    // Bar interval in seconds: the smallest gap among the latest bars. The gap
+    // between the last two alone is a whole night when the newest bar is the
+    // first of a session.
+    let barStep = Infinity
+    for (let i = allBars.length - 1; i > 0 && i >= allBars.length - 20; i--) barStep = Math.min(barStep, allBars[i].time - allBars[i - 1].time)
 
     // ===== Extended-hours shading (TradingView-style) =====
     // On intraday US-equity charts, tint the pre-market (04:00–09:30 ET) and
     // after-hours (16:00–20:00 ET) bars and draw a dashed line at the previous
     // regular-session close, so the overnight move reads at a glance.
     if (allBars.length > 3 && extHoursRef.current) {
-      const step = allBars[allBars.length - 1].time - allBars[allBars.length - 2].time
-      if (step <= 3600) {
+      if (barStep <= 3600) {
         const etMinutes = (t: number): number => {
           const d = new Date(t * 1000)
           const p = ET_FMT.formatToParts(d)
@@ -3277,28 +3290,40 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
           const p = ET_FMT.formatToParts(new Date(t * 1000))
           return `${p.find((x) => x.type === 'year')?.value}-${p.find((x) => x.type === 'month')?.value}-${p.find((x) => x.type === 'day')?.value}`
         }
-        const isExt = (t: number) => { const mm = etMinutes(t); return mm < 9 * 60 + 30 || mm >= 16 * 60 }
+        const sessions = sessionCacheRef.current
+        if (sessions.size > 60000) sessions.clear()
+        const sessionOf = (t: number): string => {
+          let k = sessions.get(t)
+          if (k === undefined) {
+            const mm = etMinutes(t)
+            k = mm < 9 * 60 + 30 ? 'pre' : mm >= 16 * 60 ? 'post' : ''
+            sessions.set(t, k)
+          }
+          return k
+        }
         const bw = (() => {
           const x0 = chart.timeScale().logicalToCoordinate(0 as Logical)
           const x1 = chart.timeScale().logicalToCoordinate(1 as Logical)
           return x0 != null && x1 != null ? Math.abs((x1 as number) - (x0 as number)) : 6
         })()
         ctx.save()
-        // Shaded runs of consecutive extended-hours bars.
+        // Shaded runs of consecutive bars of the same extended session. A run
+        // ends when the session changes, so one evening's after-hours and the
+        // next morning's pre-market each get their own colour.
         let runStart = -1
+        let runKind = ''
         for (let i = 0; i <= allBars.length; i++) {
-          const ext = i < allBars.length && isExt(allBars[i].time)
-          if (ext && runStart < 0) runStart = i
-          if (!ext && runStart >= 0) {
+          const kind = i < allBars.length ? sessionOf(allBars[i].time) : ''
+          if (runStart >= 0 && kind !== runKind) {
             const xa = chart.timeScale().logicalToCoordinate(runStart as Logical)
             const xb = chart.timeScale().logicalToCoordinate((i - 1) as Logical)
             if (xa != null && xb != null && (xb as number) >= -bw && (xa as number) <= W + bw) {
-              const pre = etMinutes(allBars[runStart].time) < 9 * 60 + 30
-              ctx.fillStyle = pre ? 'rgba(245,158,11,0.07)' : 'rgba(96,165,250,0.07)'
+              ctx.fillStyle = runKind === 'pre' ? 'rgba(245,158,11,0.09)' : 'rgba(96,165,250,0.08)'
               ctx.fillRect((xa as number) - bw / 2, 0, (xb as number) - (xa as number) + bw, H)
             }
             runStart = -1
           }
+          if (kind && runStart < 0) { runStart = i; runKind = kind }
         }
         // Previous regular close: last bar at/before 16:00 ET of the latest prior session.
         const lastDay = etDay(allBars[allBars.length - 1].time)
@@ -3797,6 +3822,23 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
     }
 
     if (!hideAllRef.current) drawingsRef.current.forEach(d => drawShape(d, false, d.id === selectedDrawingIdRef.current))
+    // Pre-market / after-hours price on daily and longer charts, whose candles
+    // only cover the regular session: a dotted line and a tag on the price axis.
+    const ext = extSessionRef.current
+    if (ext && allBars.length > 1 && barStep >= 20 * 3600) {
+      const y = main.priceToCoordinate(ext.price)
+      if (y != null && y > 8 && y < mainPaneH - 8) {
+        const col = ext.label === 'Pre' ? '#f59e0b' : '#a855f7'
+        ctx.save()
+        ctx.strokeStyle = col; ctx.globalAlpha = 0.75; ctx.lineWidth = 1; ctx.setLineDash([2, 3])
+        seg({ x: 0, y }, { x: plotW, y })
+        ctx.restore()
+        // Keep the tag clear of the chart's own last-price label.
+        const yLast = main.priceToCoordinate(allBars[allBars.length - 1].close)
+        const tagY = yLast != null && Math.abs(y - yLast) < 17 ? yLast + (y <= yLast ? -17 : 17) : y
+        axisTag(Math.max(9, Math.min(mainPaneH - 9, tagY)), ext.price, col)
+      }
+    }
     // Brush stroke in progress.
     const liveBrush = brushRef.current
     if (liveBrush && liveBrush.pts.length > 1) {
@@ -3867,7 +3909,7 @@ export default function AdvancedChart({ symbol: propSymbol = 'SPY', onSymbolChan
   }, [pointLogical, pointX])
 
   // Trigger redraw on drawings/pending/hover/tool changes
-  useEffect(() => { requestAnimationFrame(redrawOverlay) }, [drawings, pendingPts, hoverPt, activeTool, selectedDrawingId, indicators, redrawOverlay, bars, earningsMarks, dividendMarks, hideAll, lockAll])
+  useEffect(() => { requestAnimationFrame(redrawOverlay) }, [drawings, pendingPts, hoverPt, activeTool, selectedDrawingId, indicators, redrawOverlay, bars, earningsMarks, dividendMarks, hideAll, lockAll, extSession])
 
   const clearDrawings = useCallback(() => {
     if (committedRef.current.length) setDrawings([])

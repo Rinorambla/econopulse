@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import LocalErrorBoundary from '@/components/LocalErrorBoundary';
 import Footer from '@/components/Footer';
 import RequirePlan from '@/components/RequirePlan';
@@ -9,7 +9,7 @@ import { useRouter } from 'next/navigation';
 import { RefreshCw, ArrowLeft, Clock, Zap, TrendingUp, TrendingDown, BarChart3, Activity, AlertTriangle, Target, Radio } from 'lucide-react';
 import dynamic from 'next/dynamic';
 
-import { SP500_SECTORS, SECTOR_SHORT as SECTOR_SHORT_MAP, getStockWeight } from '@/lib/sp500-stocks';
+import type { Sp500Heatmap as Sp500Data } from '@/lib/sp500-shared';
 
 const NewsWidget = dynamic(() => import('@/components/NewsWidget'), { ssr: false });
 const CrossAssetTiles = dynamic(() => import('@/components/CrossAssetTiles'), { ssr: false });
@@ -17,6 +17,8 @@ const IndicesPanel = dynamic(() => import('@/components/IndicesPanel'), { ssr: f
 const EconomicCalendarPanel = dynamic(() => import('@/components/EconomicCalendarPanel'), { ssr: false });
 const TopAssetsPanel = dynamic(() => import('@/components/TopAssetsPanel'), { ssr: false });
 const LiquidityConditions = dynamic(() => import('@/components/LiquidityConditions'), { ssr: false });
+const Sp500Heatmap = dynamic(() => import('@/components/Sp500Heatmap'), { ssr: false });
+const SectorHoldings = dynamic(() => import('@/components/SectorHoldings'), { ssr: false });
 
 // ─── Types ───────────────────────────────────────────────────────────
 interface SectorPerformance {
@@ -65,108 +67,6 @@ interface EarningsSectorStat {
   beatRate: number; avgSurprise: number | null;
 }
 
-// ─── S&P 500 Sector → Stocks (from centralized config) ──────────────
-const SECTOR_STOCKS = SP500_SECTORS;
-
-// ─── Treemap layout (squarified) ────────────────────────────────────
-interface TRect { x: number; y: number; w: number; h: number; }
-interface TreemapItem { symbol: string; sector: string; pct: number; weight: number; }
-interface TreemapCell extends TRect { symbol: string; sector: string; pct: number; weight: number; }
-
-function squarify(items: TreemapItem[], rect: TRect): TreemapCell[] {
-  if (items.length === 0) return [];
-  const totalArea = rect.w * rect.h;
-  const totalWeight = items.reduce((s, i) => s + i.weight, 0) || 1;
-  const sorted = [...items].sort((a, b) => b.weight - a.weight);
-
-  const cells: TreemapCell[] = [];
-  let remaining = [...sorted];
-  let { x, y, w, h } = rect;
-
-  while (remaining.length > 0) {
-    const isHorizontal = w >= h;
-    const side = isHorizontal ? h : w;
-    const totalRemaining = remaining.reduce((s, i) => s + i.weight, 0) || 1;
-    const areaRemaining = w * h;
-
-    // Find how many items to pack in this row/column
-    let row: TreemapItem[] = [remaining[0]];
-    let rowWeight = remaining[0].weight;
-    let bestAspect = Infinity;
-
-    for (let i = 1; i < remaining.length; i++) {
-      const testRow = [...row, remaining[i]];
-      const testWeight = rowWeight + remaining[i].weight;
-      const rowArea = (testWeight / totalRemaining) * areaRemaining;
-      const rowSide = rowArea / side;
-      // Worst aspect ratio in this row
-      let worst = 0;
-      for (const item of testRow) {
-        const itemArea = (item.weight / testWeight) * rowArea;
-        const itemSide = itemArea / rowSide;
-        const aspect = Math.max(itemSide / rowSide, rowSide / itemSide);
-        worst = Math.max(worst, aspect);
-      }
-      if (worst < bestAspect) {
-        bestAspect = worst;
-        row = testRow;
-        rowWeight = testWeight;
-      } else {
-        break;
-      }
-    }
-
-    // Lay out this row/column
-    const rowArea = (rowWeight / totalRemaining) * areaRemaining;
-    const rowSize = rowArea / side;
-
-    let offset = 0;
-    for (const item of row) {
-      const itemFrac = item.weight / rowWeight;
-      const itemLen = itemFrac * side;
-      if (isHorizontal) {
-        cells.push({ ...item, x: x, y: y + offset, w: rowSize, h: itemLen });
-      } else {
-        cells.push({ ...item, x: x + offset, y: y, w: itemLen, h: rowSize });
-      }
-      offset += itemLen;
-    }
-
-    // Shrink remaining rect
-    if (isHorizontal) {
-      x += rowSize; w -= rowSize;
-    } else {
-      y += rowSize; h -= rowSize;
-    }
-    remaining = remaining.filter(i => !row.includes(i));
-  }
-  return cells;
-}
-
-function layoutSectorTreemap(
-  sectors: { sector: string; stocks: TreemapItem[] }[],
-  containerW: number, containerH: number
-): { sectorRects: (TRect & { sector: string })[]; cells: TreemapCell[] } {
-  // First level: lay out sector rectangles
-  const sectorItems = sectors.map(s => ({
-    symbol: s.sector, sector: s.sector, pct: 0,
-    weight: s.stocks.reduce((sum, st) => sum + st.weight, 0),
-  }));
-  const sectorCells = squarify(sectorItems, { x: 0, y: 0, w: containerW, h: containerH });
-
-  // Second level: within each sector rect, lay out individual stocks
-  const allCells: TreemapCell[] = [];
-  const sectorRects: (TRect & { sector: string })[] = [];
-  for (const sc of sectorCells) {
-    const sectorDef = sectors.find(s => s.sector === sc.symbol);
-    if (!sectorDef) continue;
-    sectorRects.push({ x: sc.x, y: sc.y, w: sc.w, h: sc.h, sector: sc.sector });
-    const inner = squarify(sectorDef.stocks, { x: sc.x, y: sc.y, w: sc.w, h: sc.h });
-    allCells.push(...inner);
-  }
-  return { sectorRects, cells: allCells };
-}
-
 // ─── Panel (terminal style) ─────────────────────────────────────────
 function Panel({ children, className = '', title, badge, actions }: {
   children: React.ReactNode; className?: string; title?: string; badge?: string; actions?: React.ReactNode;
@@ -197,16 +97,6 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
 
   // ─── State ─────────────────────────────────────────────────────
   const [sectorData, setSectorData] = useState<SectorPerformance[]>([]);
-  // Phones get a portrait-oriented heatmap that fits the screen width.
-  const [isNarrow, setIsNarrow] = useState(false);
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 640px)');
-    const update = () => setIsNarrow(mq.matches);
-    update();
-    mq.addEventListener('change', update);
-    return () => mq.removeEventListener('change', update);
-  }, []);
-  const [allMovers, setAllMovers] = useState<Mover[]>([]);
   const [topMovers, setTopMovers] = useState<Mover[]>([]);
   const [bottomMovers, setBottomMovers] = useState<Mover[]>([]);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
@@ -234,19 +124,15 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
   const [perfPeriod, setPerfPeriod] = useState<'daily' | 'weekly' | 'monthly' | 'quarterly' | 'ytd' | 'yearly'>('daily');
   const [rrgPeriod, setRrgPeriod] = useState<'daily' | 'weekly' | 'monthly' | 'quarterly' | 'ytd' | 'yearly'>('daily');
   const [detailLoading, setDetailLoading] = useState(false);
-  const [heatmapQuotes, setHeatmapQuotes] = useState<Mover[]>([]);
-  const [heatmapPeriod, setHeatmapPeriod] = useState<'daily' | 'weekly' | 'monthly' | '3month' | '6month' | 'ytd' | 'yearly'>('daily');
-  const [heatmapLoading, setHeatmapLoading] = useState(false);
+  // S&P 500 constituents with weights and returns: feeds the heat map, the
+  // sector holdings, market breadth and the quote lookup.
+  const [sp500, setSp500] = useState<Sp500Data | null>(null);
+  const [sp500Failures, setSp500Failures] = useState(0);
   const [earningsData, setEarningsData] = useState<EarningsEvent[]>([]);
   const [earningsLoading, setEarningsLoading] = useState(true);
   const [earningsResults, setEarningsResults] = useState<EarningsResult[]>([]);
   const [earningsSectors, setEarningsSectors] = useState<EarningsSectorStat[]>([]);
   const [resultsLoading, setResultsLoading] = useState(true);
-  // In-memory cache of already-fetched heatmap periods so switching between
-  // timeframes (1D↔1W↔1M…) is instant and never shows an empty screen.
-  const heatmapCacheRef = useRef<Record<string, Mover[]>>({});
-  const heatmapPeriodRef = useRef(heatmapPeriod);
-  useEffect(() => { heatmapPeriodRef.current = heatmapPeriod; }, [heatmapPeriod]);
 
   // ─── Fetchers ──────────────────────────────────────────────────
   const fetchSectorData = useCallback(async () => {
@@ -279,7 +165,6 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
         changePercent: Number(m.changePercent) || 0, change: Number(m.change) || 0,
       }));
       setTopMovers(top); setBottomMovers(bottom);
-      setAllMovers([...top, ...bottom]);
       setDataHealth(h => ({ ...h, movers: top.length > 0 }));
     } catch (e) { console.error(e); }
   }, [fetchT]);
@@ -354,34 +239,26 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
     finally { setDetailLoading(false); }
   }, [fetchT]);
 
-  const fetchHeatmapQuotes = useCallback(async (period = 'daily') => {
-    // Show cached data for this period immediately (instant timeframe switch,
-    // never an empty screen). Keep the previous period's data on screen while
-    // the new one loads if we have nothing cached yet.
-    const cached = heatmapCacheRef.current[period];
-    if (cached && cached.length) {
-      setHeatmapQuotes(cached);
-      setDataHealth(h => ({ ...h, heatmap: true }));
-    }
+  const fetchSp500 = useCallback(async () => {
     try {
-      // Only surface the spinner when we have nothing to show for this period.
-      if (!cached || !cached.length) setHeatmapLoading(true);
-      // Allow browser/CDN to short-circuit repeated period switches; server has its own 3-60min cache
-      const r = await fetchT(`/api/heatmap-quotes?period=${period}`, 55000);
-      if (!r.ok) return;
-      const j = await r.json();
-      if (j.ok && j.data && j.data.length) {
-        heatmapCacheRef.current[period] = j.data;
-        // Only apply if the user is still viewing this period (avoids a late
-        // response for an old period overwriting the current one).
-        if (heatmapPeriodRef.current === period) {
-          setHeatmapQuotes(j.data);
-          setDataHealth(h => ({ ...h, heatmap: j.data.length > 0 }));
-        }
+      const r = await fetchT('/api/sp500-heatmap', 45000);
+      const j = r.ok ? await r.json() : null;
+      if (j?.ok && Array.isArray(j.stocks) && j.stocks.length) {
+        setSp500(j as Sp500Data);
+        setSp500Failures(0);
+        setDataHealth(h => ({ ...h, heatmap: true, movers: true }));
+      } else {
+        setSp500Failures(n => n + 1);
       }
-    } catch (e) { console.error(e); }
-    finally { setHeatmapLoading(false); }
+    } catch (e) { console.error(e); setSp500Failures(n => n + 1); }
   }, [fetchT]);
+  // A first load that fails is tried again shortly, a few times, instead of
+  // waiting for the regular refresh.
+  useEffect(() => {
+    if (sp500 || sp500Failures === 0 || sp500Failures > 4) return;
+    const t = setTimeout(fetchSp500, 6000 * sp500Failures);
+    return () => clearTimeout(t);
+  }, [sp500, sp500Failures, fetchSp500]);
 
   // Upcoming earnings calendar (next 14 days) — FMP with Yahoo/snapshot fallback server-side.
   const fetchEarnings = useCallback(async () => {
@@ -420,61 +297,45 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
   }, [fetchT]);
 
   // ─── Effects ───────────────────────────────────────────────────
-  // Initial mount: kick off non-heatmap fetches. The heatmap fetch is handled by the
-  // period-change effect below (which runs on mount with the initial 'daily' value),
-  // avoiding a duplicate /api/heatmap-quotes call on first render.
-  useEffect(() => { fetchSectorData(); fetchTopMovers(); fetchAIAnalysis(); fetchEarnings(); fetchEarningsResults(); }, [fetchSectorData, fetchTopMovers, fetchAIAnalysis, fetchEarnings, fetchEarningsResults]);
-
-  // Re-fetch heatmap when period changes (also runs once on mount)
-  useEffect(() => { fetchHeatmapQuotes(heatmapPeriod); }, [heatmapPeriod, fetchHeatmapQuotes]);
-
-  // Background-prefetch every other timeframe once, so 1D↔1W↔1M… switches are
-  // instant (fills both the client cache and the server's warm cache).
-  useEffect(() => {
-    const t = setTimeout(async () => {
-      const periods = ['daily', 'weekly', 'monthly', '3month', '6month', 'ytd', 'yearly'];
-      for (const p of periods) {
-        if (heatmapCacheRef.current[p]?.length) continue;
-        try {
-          const r = await fetchT(`/api/heatmap-quotes?period=${p}`, 55000);
-          if (!r.ok) continue;
-          const j = await r.json();
-          if (j.ok && j.data?.length) {
-            heatmapCacheRef.current[p] = j.data;
-            if (heatmapPeriodRef.current === p) setHeatmapQuotes(j.data);
-          }
-        } catch { /* best-effort warmup */ }
-      }
-    }, 4000);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  useEffect(() => { fetchSectorData(); fetchTopMovers(); fetchAIAnalysis(); fetchEarnings(); fetchEarningsResults(); fetchSp500(); }, [fetchSectorData, fetchTopMovers, fetchAIAnalysis, fetchEarnings, fetchEarningsResults, fetchSp500]);
 
   useEffect(() => {
     const heavy = setInterval(() => {
-      if (document.visibilityState === 'visible') { fetchSectorData(); fetchTopMovers(); fetchAIAnalysis(); fetchHeatmapQuotes(heatmapPeriod); }
+      if (document.visibilityState === 'visible') { fetchSectorData(); fetchTopMovers(); fetchAIAnalysis(); }
     }, 600000);
     const movers = setInterval(() => {
       if (document.visibilityState === 'visible') fetchTopMovers();
     }, 180000);
+    // The heat map follows the market: every two minutes while the tab is open.
+    const heat = setInterval(() => {
+      if (document.visibilityState === 'visible') fetchSp500();
+    }, 120000);
     // Earnings: fast self-updating cycle (3 min) — new reports appear on their own.
     const earn = setInterval(() => {
       if (document.visibilityState === 'visible') { fetchEarnings(); fetchEarningsResults(); }
     }, 180000);
-    return () => { clearInterval(heavy); clearInterval(movers); clearInterval(earn); };
-  }, [fetchSectorData, fetchTopMovers, fetchAIAnalysis, heatmapPeriod, fetchEarnings, fetchEarningsResults]);
+    return () => { clearInterval(heavy); clearInterval(movers); clearInterval(heat); clearInterval(earn); };
+  }, [fetchSectorData, fetchTopMovers, fetchAIAnalysis, fetchSp500, fetchEarnings, fetchEarningsResults]);
 
   useEffect(() => { if (selectedSymbol) fetchStockDetail(selectedSymbol); }, [selectedSymbol, fetchStockDetail]);
 
   // ─── Derived data ─────────────────────────────────────────────
-  const stockMap = useMemo(() => {
-    const m: Record<string, Mover> = {};
-    // Heatmap quotes (Tiingo IEX bulk) are the primary source
-    for (const s of heatmapQuotes) m[s.symbol] = s;
-    // Overlay with top-movers data (may have additional symbols)
-    for (const s of allMovers) m[s.symbol] = s;
-    return m;
-  }, [heatmapQuotes, allMovers]);
+  // Today's move of every S&P 500 stock, in the shape the other panels use.
+  const heatmapQuotes = useMemo<Mover[]>(() => (sp500?.stocks || [])
+    .filter(s => s.perf.d1 != null)
+    .map(s => {
+      const pct = s.perf.d1 as number;
+      return { symbol: s.symbol, price: s.price, changePercent: pct, change: s.price - s.price / (1 + pct / 100) };
+    }), [sp500]);
+
+  // Day's gainers and losers: ranked over the whole S&P 500 once it is
+  // loaded, otherwise the movers feed.
+  const { gainers, losers } = useMemo(() => {
+    if (heatmapQuotes.length < 50) return { gainers: topMovers, losers: bottomMovers };
+    const ranked = [...heatmapQuotes].sort((a, b) => b.changePercent - a.changePercent);
+    return { gainers: ranked.slice(0, 25), losers: ranked.slice(-25).reverse() };
+  }, [heatmapQuotes, topMovers, bottomMovers]);
+  const allMovers = useMemo(() => [...gainers, ...losers], [gainers, losers]);
 
   const screenerData = useMemo(() => {
     const arr = [...allMovers];
@@ -490,7 +351,7 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
   const industryRanks = useMemo(() => [...sectorData].sort((a, b) => b.daily - a.daily), [sectorData]);
 
   const breadth = useMemo(() => {
-    // Use heatmapQuotes (90+ stocks) for more accurate breadth, fallback to allMovers
+    // All S&P 500 constituents when available, otherwise the movers list
     const source = heatmapQuotes.length > 0 ? heatmapQuotes : allMovers;
     const up = source.filter(m => m.changePercent > 0).length;
     const down = source.filter(m => m.changePercent < 0).length;
@@ -579,7 +440,8 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
     </div>
   );
 
-  if (error && sectorData.length === 0) return (
+  // The page still opens on the S&P 500 data when the sector feed is down.
+  if (error && sectorData.length === 0 && !sp500) return (
     <div className="min-h-screen bg-[#060a13]">
       <div className="container mx-auto px-4 py-8">
         <Link href="/dashboard" className="inline-flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white rounded-lg transition-colors border border-white/[0.06] mb-8">
@@ -640,162 +502,16 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
           {/* ═══ MAIN GRID ═══ */}
           <main className="p-2 space-y-2">
 
-            {/* ─── ROW 0: Full-width Treemap Heatmap ─── */}
-            <Panel title="S&P 500 Heatmap" className="min-h-[480px] relative"
-              actions={
-                <div className="flex items-center gap-1">
-                  {heatmapLoading && <div className="w-3 h-3 border border-blue-400 border-t-transparent rounded-full animate-spin mr-1" />}
-                  {(['daily','weekly','monthly','3month','6month','ytd','yearly'] as const).map(p => (
-                    <button key={p}
-                      onClick={() => setHeatmapPeriod(p)}
-                      disabled={heatmapLoading && heatmapPeriod === p}
-                      className={`px-1.5 py-0.5 text-[9px] font-semibold rounded transition-colors disabled:opacity-60 ${heatmapPeriod === p ? 'bg-blue-500/30 text-blue-300 border border-blue-500/40' : 'text-gray-500 hover:text-gray-300 hover:bg-white/5 border border-transparent'}`}>
-                      {{ daily:'1D', weekly:'1W', monthly:'1M', '3month':'3M', '6month':'6M', ytd:'YTD', yearly:'1Y' }[p]}
-                    </button>
-                  ))}
-                </div>
-              }>
-              {/* Loading overlay so users see immediate feedback when switching period */}
-              {heatmapLoading && (
-                <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/40 backdrop-blur-[2px] pointer-events-none rounded-md">
-                  <div className="flex flex-col items-center gap-2 px-4 py-3 rounded-lg bg-slate-900/80 border border-blue-500/30">
-                    <div className="w-6 h-6 border-2 border-blue-400 border-t-transparent rounded-full animate-spin" />
-                    <div className="text-[10px] text-blue-300 font-semibold uppercase tracking-wider">
-                      Updating {{ daily:'1 Day', weekly:'1 Week', monthly:'1 Month', '3month':'3 Months', '6month':'6 Months', ytd:'YTD', yearly:'1 Year' }[heatmapPeriod]}…
-                    </div>
-                  </div>
-                </div>
-              )}
-              {(() => {
-                // Portrait layout on phones (fits width, no giant sideways scroll).
-                const W = isNarrow ? 440 : 1200, H = isNarrow ? 860 : 600;
-                const SECTOR_HEADER = isNarrow ? 18 : 26; // px height for sector label bar
-                // MarketBeat-style: tiles sized by market cap, DAMPENED (w^0.72) so
-                // megacaps stand out without crushing small names into slivers.
-                const sectorGroups = Object.entries(SECTOR_STOCKS).map(([sector, syms]) => ({
-                  sector,
-                  stocks: syms.map(sym => {
-                    const mover = stockMap[sym];
-                    const pct = mover?.changePercent ?? 0;
-                    return { symbol: sym, sector, pct, weight: Math.pow(Math.max(1, getStockWeight(sym)), 0.72) };
-                  }),
-                })).filter(g => g.stocks.length > 0).sort((a, b) =>
-                  b.stocks.reduce((s, st) => s + st.weight, 0) - a.stocks.reduce((s, st) => s + st.weight, 0)
-                );
-                const { sectorRects, cells } = layoutSectorTreemap(sectorGroups, W, H);
-                // Sector tint colors for background differentiation
-                const SECTOR_TINTS: Record<string, string> = {
-                  'Technology': 'rgba(59,130,246,0.06)', 'Healthcare': 'rgba(168,85,247,0.06)',
-                  'Financial': 'rgba(234,179,8,0.06)', 'Consumer Discretionary': 'rgba(249,115,22,0.06)',
-                  'Communication': 'rgba(236,72,153,0.06)', 'Industrials': 'rgba(107,114,128,0.06)',
-                  'Consumer Staples': 'rgba(34,197,94,0.06)', 'Energy': 'rgba(239,68,68,0.06)',
-                  'Utilities': 'rgba(14,165,233,0.06)', 'Real Estate': 'rgba(168,162,158,0.06)',
-                  'Materials': 'rgba(180,83,9,0.06)',
-                };
-                const SECTOR_BORDER: Record<string, string> = {
-                  'Technology': '#3b82f6', 'Healthcare': '#a855f7',
-                  'Financial': '#eab308', 'Consumer Discretionary': '#f97316',
-                  'Communication': '#ec4899', 'Industrials': '#6b7280',
-                  'Consumer Staples': '#22c55e', 'Energy': '#ef4444',
-                  'Utilities': '#0ea5e9', 'Real Estate': '#a8a29e',
-                  'Materials': '#b45309',
-                };
-                // MarketBeat-style muted palette with a gray neutral band around 0.
-                const colorForPct = (p: number) =>
-                  p > 3 ? '#3fa35c' : p > 2 ? '#3a9152' : p > 1 ? '#347d48' : p > 0.5 ? '#2f6b3f' :
-                  p > 0.1 ? '#2a5a37' : p >= -0.1 ? '#444c56' : p > -0.5 ? '#6b4044' :
-                  p > -1 ? '#8a3d43' : p > -2 ? '#a83a41' : p > -3 ? '#c23940' : '#d93a41';
-                return (
-                  // Desktop keeps ~1:1 scale for crisp labels; phones use the portrait layout above.
-                  <div className="overflow-x-auto">
-                    <svg viewBox={`0 0 ${W} ${H}`} className={`w-full ${isNarrow ? '' : 'min-w-[1100px]'}`} style={isNarrow ? undefined : { maxHeight: '620px' }} preserveAspectRatio="xMidYMid meet">
-                    <rect width={W} height={H} fill="#0b1120" />
-                    {/* Sector regions: tinted background + header bar + border */}
-                    {sectorRects.map(sr => {
-                      const borderColor = SECTOR_BORDER[sr.sector] || '#334155';
-                      const tint = SECTOR_TINTS[sr.sector] || 'rgba(255,255,255,0.03)';
-                      const showLabel = sr.w > 50 && sr.h > 24;
-                      const avgPct = (() => {
-                        const sectorCells = cells.filter(c => c.sector === sr.sector);
-                        if (!sectorCells.length) return 0;
-                        return sectorCells.reduce((s, c) => s + c.pct, 0) / sectorCells.length;
-                      })();
-                      return (
-                        <g key={sr.sector}>
-                          {/* Sector background tint */}
-                          <rect x={sr.x} y={sr.y} width={sr.w} height={sr.h} fill={tint} />
-                          {/* Sector border */}
-                          <rect x={sr.x} y={sr.y} width={sr.w} height={sr.h} fill="none" stroke={borderColor} strokeWidth="3" strokeOpacity="0.7" />
-                          {/* Sector header bar */}
-                          {showLabel && (
-                            <>
-                              <rect x={sr.x + 1} y={sr.y + 1} width={sr.w - 2} height={SECTOR_HEADER} fill="rgba(0,0,0,0.85)" rx="1" />
-                              <circle cx={sr.x + 11} cy={sr.y + SECTOR_HEADER / 2 + 1} r="4" fill={borderColor} />
-                              <text x={sr.x + 20} y={sr.y + SECTOR_HEADER / 2 + 1} fontSize="13" fill="white" fontWeight="800" dominantBaseline="central" letterSpacing="0.5">
-                                {SECTOR_SHORT_MAP[sr.sector] || sr.sector.toUpperCase()}
-                              </text>
-                              {sr.w > 140 && (
-                                <text x={sr.x + sr.w - 6} y={sr.y + SECTOR_HEADER / 2 + 1} fontSize="12" fill={avgPct >= 0 ? '#4ade80' : '#f87171'} fontWeight="700" textAnchor="end" dominantBaseline="central">
-                                  {avgPct >= 0 ? '+' : ''}{avgPct.toFixed(2)}%
-                                </text>
-                              )}
-                            </>
-                          )}
-                        </g>
-                      );
-                    })}
-                    {/* Individual stock cells */}
-                    {cells.map(cell => {
-                      const minDim = Math.min(cell.w, cell.h);
-                      const showSymbol = cell.w > 18 && cell.h > 12;
-                      const showPct = cell.w > 28 && cell.h > 22;
-                      const symbolSize = minDim > 60 ? 16 : minDim > 40 ? 13 : minDim > 25 ? 10 : minDim > 15 ? 8 : 6;
-                      const pctSize = minDim > 60 ? 12 : minDim > 40 ? 10 : 8;
-                      return (
-                        <g key={cell.symbol} className="cursor-pointer" onClick={() => setSelectedSymbol(cell.symbol)}>
-                          <rect x={cell.x + 0.5} y={cell.y + 0.5} width={Math.max(0, cell.w - 1)} height={Math.max(0, cell.h - 1)}
-                            fill={colorForPct(cell.pct)} rx="1" stroke="#0b1120" strokeWidth="0.5"
-                            className="hover:brightness-125 transition-all"
-                            opacity={selectedSymbol === cell.symbol ? 1 : 0.85} />
-                          {showSymbol && (
-                            <text x={cell.x + cell.w / 2} y={cell.y + cell.h / 2 - (showPct ? pctSize * 0.4 : 0)}
-                              textAnchor="middle" dominantBaseline="central"
-                              fontSize={symbolSize} fill="white" fontWeight="700"
-                              className="hover:underline"
-                              onClick={(e) => { e.stopPropagation(); goToChart(cell.symbol); }}>
-                              {cell.symbol}
-                            </text>
-                          )}
-                          {showPct && (
-                            <text x={cell.x + cell.w / 2} y={cell.y + cell.h / 2 + symbolSize * 0.6}
-                              textAnchor="middle" dominantBaseline="central"
-                              fontSize={pctSize} fill="rgba(255,255,255,0.8)" fontWeight="500">
-                              {cell.pct >= 0 ? '+' : ''}{cell.pct.toFixed(2)}%
-                            </text>
-                          )}
-                          <title>{`${cell.symbol} (${cell.sector}): ${cell.pct >= 0 ? '+' : ''}${cell.pct.toFixed(2)}%`}</title>
-                        </g>
-                      );
-                    })}
-                    {selectedSymbol && (() => {
-                      const sel = cells.find(c => c.symbol === selectedSymbol);
-                      return sel ? (
-                        <rect x={sel.x} y={sel.y} width={sel.w} height={sel.h} fill="none" stroke="#3b82f6" strokeWidth="2" rx="1" />
-                      ) : null;
-                    })()}
-                    </svg>
-                  </div>
-                );
-              })()}
-              {/* MarketBeat-style color scale legend */}
-              <div className="flex items-center justify-end gap-1 px-3 py-2 border-t border-[#1e293b]">
-                {[
-                  ['-3%', '#d93a41'], ['-2%', '#c23940'], ['-1%', '#a83a41'], ['0%', '#444c56'],
-                  ['+1%', '#347d48'], ['+2%', '#3a9152'], ['+3%', '#3fa35c'],
-                ].map(([label, color]) => (
-                  <span key={label} className="px-2.5 py-1 rounded-sm text-[10px] font-bold text-white tabular-nums" style={{ background: color }}>{label}</span>
-                ))}
-              </div>
+            {/* ─── ROW 0: Full-width S&P 500 heat map ─── */}
+            <Panel title="S&P 500 Heatmap" badge={sp500 ? `${sp500.stocks.length} stocks` : undefined} className="min-h-[480px]">
+              <Sp500Heatmap
+                data={sp500}
+                failed={sp500Failures > 4}
+                onRetry={() => { setSp500Failures(0); fetchSp500(); }}
+                selected={selectedSymbol}
+                onSelect={setSelectedSymbol}
+                onOpenChart={goToChart}
+              />
             </Panel>
 
             {/* ─── ROW 0.5: Top Assets by Market Cap | Liquidity Conditions ─── */}
@@ -857,12 +573,12 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
                   <div className="p-2">
                     <div className="text-[9px] text-gray-500 font-semibold uppercase tracking-wider mb-1.5">Price % Change Today</div>
                     <div className="space-y-0.5">
-                      {[...topMovers.slice(0, 5), ...bottomMovers.slice(0, 5)]
+                      {[...gainers.slice(0, 5), ...losers.slice(0, 5)]
                         .sort((a, b) => b.changePercent - a.changePercent)
                         .map(m => {
                           const maxAbs = Math.max(
-                            ...topMovers.map(t => Math.abs(t.changePercent)),
-                            ...bottomMovers.map(t => Math.abs(t.changePercent)), 1
+                            ...gainers.map(t => Math.abs(t.changePercent)),
+                            ...losers.map(t => Math.abs(t.changePercent)), 1
                           );
                           const barW = Math.abs(m.changePercent) / maxAbs * 100;
                           return (
@@ -950,24 +666,14 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
                       ))}
                     </div>
                   }>
-                  <div className="p-2 space-y-0.5">
-                    {[...sectorData].sort((a, b) => (b[perfPeriod] ?? 0) - (a[perfPeriod] ?? 0)).slice(0, 11).map((s, i) => {
-                      const val = (s as unknown as Record<string, number>)[perfPeriod] ?? 0;
-                      const maxAbs = Math.max(...sectorData.map(x => Math.abs((x as unknown as Record<string, number>)[perfPeriod] ?? 0)), 1);
-                      const barW = Math.abs(val) / maxAbs * 100;
-                      return (
-                        <div key={s.sector} className="flex items-center gap-1.5 h-5">
-                          <span className="text-[8px] text-gray-500 w-3 text-right">{i + 1}</span>
-                          <span className="text-[9px] text-gray-300 w-20 truncate">{s.sector.replace('Consumer ', '')}</span>
-                          <div className="flex-1 h-3 bg-white/[0.02] rounded-sm overflow-hidden">
-                            <div className={`h-full rounded-sm transition-all ${val >= 0 ? 'bg-emerald-500/50' : 'bg-red-500/50'}`}
-                              style={{ width: `${Math.max(2, barW)}%` }} />
-                          </div>
-                          <span className={`text-[9px] font-mono w-12 text-right ${pctColor(val)}`}>{fmtPct(val)}%</span>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <SectorHoldings
+                    sectors={sectorData}
+                    period={perfPeriod}
+                    stocks={sp500?.stocks ?? null}
+                    holdingsAsOf={sp500?.holdingsAsOf}
+                    onSelect={setSelectedSymbol}
+                    onOpenChart={goToChart}
+                  />
                 </Panel>
               </div>
             </div>

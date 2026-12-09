@@ -8,6 +8,7 @@ export interface PerfHorizons {
   w1: number | null;
   m1: number | null;
   m3: number | null;
+  m6: number | null;
   ytd: number | null;
   y1: number | null;
 }
@@ -20,6 +21,7 @@ export interface HorizonRefs {
   w1: number | null;
   m1: number | null;
   m3: number | null;
+  m6: number | null;
   ytd: number | null;
   y1: number | null;
 }
@@ -62,6 +64,7 @@ export function horizonReferences(timestamps: number[], closes: Array<number | n
     w1: refAt(lastTs - 7 * DAY),
     m1: refAt(monthsAgo(1)),
     m3: refAt(monthsAgo(3)),
+    m6: refAt(monthsAgo(6)),
     // Year-to-date is measured from the final close of the previous year.
     ytd: refAt(yearStart - 1),
     y1: refAt(monthsAgo(12), 6),
@@ -73,5 +76,5 @@ export function computeHorizons(timestamps: number[], closes: Array<number | nul
   const r = horizonReferences(timestamps, closes);
   if (!r) return null;
   const pct = (ref: number | null) => (ref != null && ref > 0 ? +(((r.last - ref) / ref) * 100).toFixed(2) : null);
-  return { last: r.last, asOf: r.asOf, d1: pct(r.d1), w1: pct(r.w1), m1: pct(r.m1), m3: pct(r.m3), ytd: pct(r.ytd), y1: pct(r.y1) };
+  return { last: r.last, asOf: r.asOf, d1: pct(r.d1), w1: pct(r.w1), m1: pct(r.m1), m3: pct(r.m3), m6: pct(r.m6), ytd: pct(r.ytd), y1: pct(r.y1) };
 }

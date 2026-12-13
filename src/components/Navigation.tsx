@@ -44,7 +44,6 @@ export function Navigation({ className }: NavigationProps) {
   const { user, signOut } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
-  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const isIOSApp = useIsIOSApp();
   
   const handleSignOut = async () => {
@@ -55,17 +54,16 @@ export function Navigation({ className }: NavigationProps) {
   
   // Close on ESC
   useEffect(() => {
-    if (!mobileOpen && !userMenuOpen && !toolsMenuOpen) return;
+    if (!mobileOpen && !userMenuOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setMobileOpen(false);
         setUserMenuOpen(false);
-        setToolsMenuOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mobileOpen, userMenuOpen, toolsMenuOpen]);
+  }, [mobileOpen, userMenuOpen]);
 
   // Close user menu on outside click/tap
   useEffect(() => {
@@ -77,17 +75,6 @@ export function Navigation({ className }: NavigationProps) {
     window.addEventListener('pointerdown', onPointer);
     return () => window.removeEventListener('pointerdown', onPointer);
   }, [userMenuOpen]);
-
-  // Close AI tools menu on outside click/tap
-  useEffect(() => {
-    if (!toolsMenuOpen) return;
-    const onPointer = (e: PointerEvent) => {
-      const target = e.target as HTMLElement;
-      if (!target.closest('[data-tools-menu]')) setToolsMenuOpen(false);
-    };
-    window.addEventListener('pointerdown', onPointer);
-    return () => window.removeEventListener('pointerdown', onPointer);
-  }, [toolsMenuOpen]);
 
   // Close mobile menu on outside tap/click (backdrop may not cover the whole
   // viewport when an ancestor creates a fixed-position containing block)
@@ -108,7 +95,12 @@ export function Navigation({ className }: NavigationProps) {
       {/* Left: Logo */}
       <div className="shrink-0">
         <NavigationLink href="/" className="flex items-center">
-          <Logo size={40} showText textVariant="domain" layout="stacked" />
+          <Logo
+            size={28}
+            showText
+            textVariant="domain"
+            className="!gap-2.5 [&_span]:!text-[15px] [&_span]:!mr-0 [&_span]:!top-0 [&_span]:!tracking-[0.12em]"
+          />
         </NavigationLink>
       </div>
 
@@ -120,52 +112,29 @@ export function Navigation({ className }: NavigationProps) {
           aria-controls="mobile-nav"
           aria-expanded={mobileOpen}
           onClick={() => setMobileOpen((v) => !v)}
-          className="inline-flex items-center justify-center rounded-lg p-2 text-white/90 hover:text-white hover:bg-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500"
+          className="inline-flex items-center justify-center rounded-md p-2 -mr-2 text-white/90 hover:text-white hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/40"
         >
-          <svg className={`${mobileOpen ? 'hidden' : 'block'} h-6 w-6`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <line x1="3" y1="6" x2="21" y2="6" />
-            <line x1="3" y1="12" x2="21" y2="12" />
-            <line x1="3" y1="18" x2="21" y2="18" />
+          <svg className={`${mobileOpen ? 'hidden' : 'block'} h-6 w-6`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+            <line x1="3" y1="7" x2="21" y2="7" />
+            <line x1="3" y1="17" x2="21" y2="17" />
           </svg>
-          <svg className={`${mobileOpen ? 'block' : 'hidden'} h-6 w-6`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <svg className={`${mobileOpen ? 'block' : 'hidden'} h-6 w-6`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
             <line x1="18" y1="6" x2="6" y2="18" />
             <line x1="6" y1="6" x2="18" y2="18" />
           </svg>
         </button>
       </div>
 
-      {/* Center: Links (desktop) */}
-  <nav className="hidden md:flex items-center flex-nowrap gap-1 sm:gap-2 ml-1 sm:ml-2 whitespace-nowrap">
-        {/* Always show feature links; grouped into a single dropdown menu */}
-  <div className="relative shrink-0" data-tools-menu>
-          <button
-            type="button"
-            onClick={() => setToolsMenuOpen(v => !v)}
-            aria-haspopup="menu"
-            aria-expanded={toolsMenuOpen}
-            aria-label="Open menu"
-            className="group relative inline-flex items-center justify-center text-white/90 hover:text-white p-2 rounded-lg transition-all duration-300 hover:bg-gradient-to-r hover:from-blue-500/20 hover:to-purple-500/20 hover:shadow-lg hover:shadow-blue-500/25 hover:scale-105"
-          >
-            <svg className="h-6 w-6 relative z-10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="3" y1="6" x2="21" y2="6" />
-              <line x1="3" y1="12" x2="21" y2="12" />
-              <line x1="3" y1="18" x2="21" y2="18" />
-            </svg>
-          </button>
-          {toolsMenuOpen && (
-            <div role="menu" className="absolute left-0 top-full mt-2 w-52 rounded-xl bg-slate-900 border border-white/20 shadow-2xl overflow-hidden z-[100] py-1">
-              {/* All app sections open from the Dashboard sidebar (terminal) */}
-              <NavigationLink href="/dashboard" className="block px-4 py-2.5 text-[13px] font-semibold text-white/90 hover:text-white hover:bg-blue-600/30" onClick={() => setToolsMenuOpen(false)}>
-                Dashboard
-              </NavigationLink>
-              {!isIOSApp && (
-              <NavigationLink href="/pricing" className="block px-4 py-2.5 text-[13px] font-semibold text-white/90 hover:text-white hover:bg-cyan-600/30" onClick={() => setToolsMenuOpen(false)}>
-                Pricing
-              </NavigationLink>
-              )}
-            </div>
-          )}
-        </div>
+      {/* Center: Links (desktop). All app sections open from the Dashboard sidebar (terminal) */}
+      <nav className="hidden md:flex items-center gap-7 ml-10 whitespace-nowrap">
+        <NavigationLink href="/dashboard" className="group py-2">
+          <span className="text-[14px] text-white/65 transition-colors group-hover:text-white">Dashboard</span>
+        </NavigationLink>
+        {!isIOSApp && (
+          <NavigationLink href="/pricing" className="group py-2">
+            <span className="text-[14px] text-white/65 transition-colors group-hover:text-white">Pricing</span>
+          </NavigationLink>
+        )}
       </nav>
 
       {/* Right: Auth (desktop) */}
@@ -244,13 +213,12 @@ export function Navigation({ className }: NavigationProps) {
         )}
       </div>
       ) : (
-        <div className="ml-auto hidden md:flex items-center gap-2 shrink-0">
-          <NavigationLink href="/signup" className="group relative text-white/90 hover:text-white px-3 py-2 rounded-lg text-[13px] sm:text-sm font-semibold transition-all duration-300 hover:bg-white/10">
-            <span className="relative z-10">Sign Up</span>
+        <div className="ml-auto hidden md:flex items-center gap-6 shrink-0">
+          <NavigationLink href="/signup" className="group py-2">
+            <span className="text-[14px] text-white/65 transition-colors group-hover:text-white">Sign up</span>
           </NavigationLink>
-          <NavigationLink href="/login" className="group relative bg-gradient-to-r from-blue-500 to-blue-700 hover:from-blue-700 hover:to-blue-800 text-white px-4 sm:px-5 py-2 rounded-lg sm:rounded-xl text-[13px] sm:text-sm font-semibold transition-all duration-300 hover:shadow-lg hover:shadow-blue-700/30 hover:scale-105 active:scale-95">
-            <span className="relative z-10">Login</span>
-            <div className="absolute inset-0 rounded-xl bg-gradient-to-r from-blue-700 to-blue-800 opacity-0 group-hover:opacity-100 transition-opacity duration-300"></div>
+          <NavigationLink href="/login" className="inline-flex h-9 items-center rounded-[3px] bg-[#f4f2ec] px-4 transition-colors hover:bg-white">
+            <span className="text-[14px] font-medium text-[#0a0c10]">Log in</span>
           </NavigationLink>
         </div>
       )}
@@ -266,7 +234,7 @@ export function Navigation({ className }: NavigationProps) {
             onClick={() => setMobileOpen(false)}
           />
           {/* Panel */}
-          <div id="mobile-nav" className="absolute top-0 left-0 right-0 bg-slate-950 border-b border-slate-800 shadow-xl">
+          <div id="mobile-nav" className="absolute top-0 left-0 right-0 bg-[#06080c] border-b border-white/10 shadow-xl">
             <div className="px-4 py-4 space-y-1">
               {/* All app sections open from the Dashboard sidebar (terminal) */}
               <NavigationLink href="/dashboard" className="block w-full text-white/90 hover:text-white px-3 py-2 rounded-lg hover:bg-white/10" onClick={() => setMobileOpen(false)}>
@@ -297,11 +265,11 @@ export function Navigation({ className }: NavigationProps) {
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-2">
-                  <NavigationLink href="/signup" className="text-center text-white/90 hover:text-white px-3 py-2 rounded-lg hover:bg-white/10" onClick={() => setMobileOpen(false)}>
-                    Sign Up
+                  <NavigationLink href="/signup" className="text-center text-white/90 hover:text-white px-3 py-2.5 rounded-[3px] hover:bg-white/10" onClick={() => setMobileOpen(false)}>
+                    Sign up
                   </NavigationLink>
-                  <NavigationLink href="/login" className="text-center bg-gradient-to-r from-blue-500 to-blue-700 text-white px-3 py-2 rounded-lg font-semibold" onClick={() => setMobileOpen(false)}>
-                    Login
+                  <NavigationLink href="/login" className="rounded-[3px] bg-[#f4f2ec] px-3 py-2.5 text-center" onClick={() => setMobileOpen(false)}>
+                    <span className="font-medium text-[#0a0c10]">Log in</span>
                   </NavigationLink>
                 </div>
               )}

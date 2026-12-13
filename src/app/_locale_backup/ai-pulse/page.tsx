@@ -17,6 +17,7 @@ const IndicesPanel = dynamic(() => import('@/components/IndicesPanel'), { ssr: f
 const EconomicCalendarPanel = dynamic(() => import('@/components/EconomicCalendarPanel'), { ssr: false });
 const TopAssetsPanel = dynamic(() => import('@/components/TopAssetsPanel'), { ssr: false });
 const LiquidityConditions = dynamic(() => import('@/components/LiquidityConditions'), { ssr: false });
+const PolicyRates = dynamic(() => import('@/components/PolicyRates'), { ssr: false });
 const Sp500Heatmap = dynamic(() => import('@/components/Sp500Heatmap'), { ssr: false });
 const SectorHoldings = dynamic(() => import('@/components/SectorHoldings'), { ssr: false });
 
@@ -523,6 +524,11 @@ export default function AIPulsePage({ params }: { params: Promise<{ locale: stri
                 <LiquidityConditions />
               </Panel>
             </div>
+
+            {/* ─── ROW 0.6: Central bank policy rates by country ─── */}
+            <Panel title="Central Bank Policy Rates" badge="BY COUNTRY" className="min-h-[440px]">
+              <PolicyRates />
+            </Panel>
 
             {/* ─── ROW 1: Screener | Company + Industry ─── */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-2">

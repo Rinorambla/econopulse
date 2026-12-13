@@ -199,6 +199,32 @@ hr, .border, .divide-y > * + * {
   border-color: var(--color-border);
 }
 
+/* ===== Home page type =====
+   The fonts are loaded in src/app/page.tsx and exposed as variables on .home. */
+.home {
+  font-family: var(--font-home-sans), ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+.home-display {
+  font-family: var(--font-home-display), 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
+  font-optical-sizing: auto;
+  font-weight: 400;
+}
+.home-mono {
+  font-family: var(--font-home-mono), ui-monospace, 'SFMono-Regular', Menlo, monospace;
+}
+/* Underline that retracts on hover. */
+.home-textlink > span {
+  background-image: linear-gradient(currentColor, currentColor);
+  background-repeat: no-repeat;
+  background-position: 0 100%;
+  background-size: 100% 1px;
+  padding-bottom: 3px;
+  transition: background-size 220ms ease, color 150ms ease;
+}
+.home-textlink:hover > span { background-size: 0% 1px; background-position: 100% 100%; }
+
 /* ===== AI Text Motion Utilities ===== */
 @keyframes ai-float {
   0% { transform: translateY(0); }

@@ -211,7 +211,8 @@ hr, .border, .divide-y > * + * {
   font-optical-sizing: auto;
   font-weight: 400;
 }
-.home-mono {
+.home-mono,
+.ep-mono {
   font-family: var(--font-home-mono), ui-monospace, 'SFMono-Regular', Menlo, monospace;
 }
 /* Underline that retracts on hover. */

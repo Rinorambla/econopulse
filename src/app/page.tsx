@@ -2,15 +2,11 @@ export const dynamic = 'force-dynamic';
 
 import { Suspense } from 'react';
 import Image from 'next/image';
-import { Newsreader, IBM_Plex_Sans, IBM_Plex_Mono } from 'next/font/google';
 import Footer from '@/components/Footer';
 import { NavigationLink } from '@/components/Navigation';
 import MarketTape, { MarketTapeSkeleton } from '@/components/home/MarketTape';
 import PricingLink from '@/components/home/PricingLink';
-
-const display = Newsreader({ subsets: ['latin'], style: ['normal', 'italic'], axes: ['opsz'], variable: '--font-home-display', display: 'swap' });
-const sans = IBM_Plex_Sans({ subsets: ['latin'], weight: ['400', '500', '600'], variable: '--font-home-sans', display: 'swap' });
-const mono = IBM_Plex_Mono({ subsets: ['latin'], weight: ['400', '500'], variable: '--font-home-mono', display: 'swap' });
+import { display, sans, mono } from './fonts';
 
 const SECTIONS = [
   { href: '/dashboard', name: 'Dashboard', text: 'Watchlists across stocks, ETFs, currencies and crypto, with options positioning beside each price.' },

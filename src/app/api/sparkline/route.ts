@@ -27,24 +27,24 @@ export async function GET(req: NextRequest) {
       return true;
     });
 
-    if (missing.length) {
-      const qs = new URLSearchParams({ symbols: missing.join(','), range: '1mo', interval: '1d' });
+    // Yahoo rejects a spark request with more than 20 symbols (HTTP 400).
+    for (let i = 0; i < missing.length; i += 20) {
+      const qs = new URLSearchParams({ symbols: missing.slice(i, i + 20).join(','), range: '1mo', interval: '1d' });
       const r = await fetch(`https://query1.finance.yahoo.com/v7/finance/spark?${qs}`, {
         headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
         signal: AbortSignal.timeout(8000),
         next: { revalidate: 600 },
       });
-      if (r.ok) {
-        const js: any = await r.json();
-        const results: any[] = js?.spark?.result || [];
-        for (const item of results) {
-          const sym = String(item?.symbol || '').toUpperCase();
-          const resp = item?.response?.[0];
-          const closes: number[] = (resp?.indicators?.quote?.[0]?.close || []).filter((v: any) => typeof v === 'number' && isFinite(v));
-          if (sym && closes.length >= 2) {
-            out[sym] = closes;
-            CACHE.set(sym, { at: now, closes });
-          }
+      if (!r.ok) continue;
+      const js: any = await r.json();
+      const results: any[] = js?.spark?.result || [];
+      for (const item of results) {
+        const sym = String(item?.symbol || '').toUpperCase();
+        const resp = item?.response?.[0];
+        const closes: number[] = (resp?.indicators?.quote?.[0]?.close || []).filter((v: any) => typeof v === 'number' && isFinite(v));
+        if (sym && closes.length >= 2) {
+          out[sym] = closes;
+          CACHE.set(sym, { at: now, closes });
         }
       }
     }

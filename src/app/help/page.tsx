@@ -66,7 +66,7 @@ export default function HelpPage() {
 					{ q: "How does the AI Portfolio Builder work?", a: "It analyzes market conditions and your preferences (risk tolerance, horizon, goals) and generates a suggested allocation with reasoning. It is a research tool, not personalized financial advice." },
 					{ q: "What is EconoAI?", a: "An AI chat assistant with live market data: ask about the economy, rates, inflation, valuations, sectors or single names and it answers using current data feeds." },
 					{ q: "What is Market DNA?", a: "A pattern-recognition engine comparing today's cross-asset structure with historical regimes (2000, 2007, 2020…) including similarity scores, sector vulnerabilities, correlation anomalies and peak signals." },
-					{ q: "What is Visual AI?", a: "A visual macro intelligence suite: global risk map with conflicts, shipping chokepoints and central banks, plus AI-generated visual insights across yields, real estate, PMI, trade and more." },
+					{ q: "What is Visual AI?", a: "A world map with four views: wars, conflicts and flashpoints; ship traffic through the main maritime chokepoints (IMF PortWatch); government debt by country (IMF); and population by country (World Bank)." },
 				],
 			},
 			{

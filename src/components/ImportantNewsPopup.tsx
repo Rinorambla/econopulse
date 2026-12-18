@@ -62,7 +62,7 @@ export default function ImportantNewsPopup() {
             <li key={n.id} className="text-[12px]">
               <a className="text-blue-300 hover:text-blue-200 font-medium" href={n.url} target="_blank" rel="noreferrer">{n.title}</a>
               {n.description && <div className="text-gray-300 mt-0.5">{n.description}</div>}
-              <div className="text-[11px] text-gray-500 mt-0.5">{n.source || 'News'} · {n.publishedDate ? new Date(n.publishedDate).toLocaleString() : ''}</div>
+              <div className="text-[11px] text-gray-500 mt-0.5">{n.source && !/yahoo/i.test(n.source) ? n.source : 'News'} · {n.publishedDate ? new Date(n.publishedDate).toLocaleString() : ''}</div>
             </li>
           ))}
         </ul>

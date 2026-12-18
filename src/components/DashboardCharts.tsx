@@ -2,7 +2,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip as RTooltip, ResponsiveContainer, CartesianGrid,
-  PieChart, Pie, Cell, ScatterChart, Scatter, Legend, Sankey
+  PieChart, Pie, Cell, ScatterChart, Scatter, Legend
 } from 'recharts';
 
 // DashboardCharts: dynamically imported to keep initial dashboard bundle smaller.
@@ -12,7 +12,6 @@ interface EnrichedItem {
   performance: string; // e.g. "+1.23%"
   sector?: string;
   category?: string;
-  intradayFlow?: string;
   aiSignal?: {
     momentum: number;
     relativeStrength: number;
@@ -33,17 +32,6 @@ const ChartTooltip = ({ active, payload, label }: any) => {
   if (!active || !payload || !payload.length) return null;
   const lines = payload.map((p:any) => `${p.name||p.dataKey}: ${p.value}`);
   return <SmallTooltip lines={[label, ...lines]} />;
-};
-
-// Qualitative intraday flow → numeric score
-const parseFlow = (f?: string) => {
-  if(!f) return 0; const k=f.toLowerCase();
-  if (k.includes('gamma bull')) return 3;
-  if (k.includes('buy to open')) return 2;
-  if (k.includes('call hedging')) return 1;
-  if (k.includes('put selling')) return -2;
-  if (k.includes('hedge flow')) return -1;
-  return 0; // unusual/delta neutral treated as neutral
 };
 
 const categoryColor = (cat:string) => {
@@ -72,7 +60,7 @@ const aiLabelColor = (lbl:string) => {
 
 export default function DashboardCharts({ enrichedData }: Props) {
   const [showCharts, setShowCharts] = useState(true);
-  const [chartMode, setChartMode] = useState<'sectors'|'categories'|'ai'|'scatter'|'flow'>('sectors');
+  const [chartMode, setChartMode] = useState<'sectors'|'categories'|'ai'|'scatter'>('sectors');
 
   const sectorPerfData = useMemo(() => {
     const m: Record<string,{sum:number;count:number}> = {};
@@ -106,54 +94,11 @@ export default function DashboardCharts({ enrichedData }: Props) {
       }));
   }, [enrichedData]);
 
-  const flowDirectionData = useMemo(()=>{
-    const map: Record<string,{sum:number;count:number}> = {};
-    enrichedData.forEach(d=>{
-      if(!d.intradayFlow) return;
-      const v = parseFlow(d.intradayFlow);
-      const sector = d.sector || 'Other';
-      if(!map[sector]) map[sector]={sum:0,count:0};
-      map[sector].sum += v;
-      map[sector].count += 1;
-    });
-    return Object.entries(map)
-      .map(([sector,val])=>({ sector, netFlow:+val.sum.toFixed(2) }))
-      .sort((a,b)=> Math.abs(b.netFlow) - Math.abs(a.netFlow))
-      .slice(0,12);
-  }, [enrichedData]);
-  const totalNetFlow = useMemo(()=> flowDirectionData.reduce((a,b)=> a + b.netFlow, 0), [flowDirectionData]);
-
-  // Sankey-style flow data: Inflow/Outflow -> Sectors (based on intradayFlow heuristic)
-  const sankeyData = useMemo(() => {
-    const sectors = flowDirectionData.map(d => d.sector);
-    const nodes = [
-      { name: 'Inflow' },
-      { name: 'Outflow' },
-      ...sectors.map(s => ({ name: s }))
-    ];
-    const inflowIndex = 0;
-    const outflowIndex = 1;
-    const baseIdx = 2;
-    const links: Array<{ source:number; target:number; value:number }> = [];
-    flowDirectionData.forEach((d, i) => {
-      const target = baseIdx + i;
-      if (d.netFlow > 0) links.push({ source: inflowIndex, target, value: Math.abs(d.netFlow) });
-      else if (d.netFlow < 0) links.push({ source: outflowIndex, target, value: Math.abs(d.netFlow) });
-    });
-    // Normalize values to avoid zeros
-    const minVal = links.reduce((m,l)=> Math.min(m,l.value), Infinity);
-    if (Number.isFinite(minVal) && minVal > 0 && minVal < 1) {
-      const k = 1/minVal;
-      links.forEach(l => { l.value = +(l.value * k).toFixed(2); });
-    }
-    return { nodes, links };
-  }, [flowDirectionData]);
-
   return (
     <div className="bg-slate-800 border border-slate-700 rounded p-4">
       <div className="flex items-center gap-2 mb-3 text-xs">
         <button onClick={()=>setShowCharts(s=>!s)} className="px-2 py-1 rounded border border-slate-600 bg-slate-700 hover:bg-slate-600 font-medium">{showCharts?'Hide Charts':'Show Charts'}</button>
-        {['sectors','categories','ai','scatter','flow'].map(m=> (
+        {['sectors','categories','ai','scatter'].map(m=> (
           <button key={m} onClick={()=>setChartMode(m as any)} className={`px-2 py-1 rounded border text-[11px] ${chartMode===m?'bg-blue-600 border-blue-500':'bg-slate-700 border-slate-600 hover:bg-slate-600'}`}>{m}</button>
         ))}
         <span className="ml-auto text-[10px] text-gray-400">Analytical charts (lazy)</span>
@@ -207,7 +152,6 @@ export default function DashboardCharts({ enrichedData }: Props) {
             </div>
           )}
           {chartMode==='scatter' && (
-            <>
               <div className="h-72 md:col-span-2">
                 <h3 className="text-xs font-semibold mb-2 text-gray-300">Momentum vs Relative Strength</h3>
                 <ResponsiveContainer width="100%" height="100%">
@@ -223,44 +167,11 @@ export default function DashboardCharts({ enrichedData }: Props) {
                   </ScatterChart>
                 </ResponsiveContainer>
               </div>
-              <div className="h-72 md:col-span-2">
-                <h3 className="text-xs font-semibold mb-2 text-gray-300">Flow Direction (Intraday Net Flow by Sector)</h3>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={flowDirectionData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#334155" />
-                    <XAxis dataKey="sector" tick={{fontSize:10, fill:'#94a3b8'}} interval={0} angle={-35} textAnchor='end' height={70} />
-                    <YAxis tick={{fontSize:10, fill:'#94a3b8'}} width={40} />
-                    <RTooltip content={<ChartTooltip />} />
-                    <Bar dataKey="netFlow" radius={[2,2,0,0]}>
-                      {flowDirectionData.map((d,i)=>(<Cell key={i} fill={d.netFlow>=0?'#16a34a':'#dc2626'} />))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-                <div className="mt-1 text-[10px] text-gray-400">Total Net Flow: <span className={totalNetFlow>=0?'text-green-400':'text-red-400'}>{totalNetFlow.toFixed(2)}</span></div>
-              </div>
-            </>
-          )}
-          {chartMode==='flow' && (
-            <div className="h-80 md:col-span-2">
-              <h3 className="text-xs font-semibold mb-2 text-gray-300">Money Flow by Sector (Sankey)</h3>
-              <ResponsiveContainer width="100%" height="100%">
-                <Sankey
-                  data={sankeyData as any}
-                  nodePadding={18}
-                  nodeWidth={10}
-                  margin={{ left: 10, right: 10, top: 10, bottom: 10 }}
-                  linkCurvature={0.5}
-                >
-                  <RTooltip content={<ChartTooltip />} />
-                </Sankey>
-              </ResponsiveContainer>
-              <div className="mt-1 text-[10px] text-gray-400">Heuristic net intraday flow per sector. Left: Inflow/Outflow sources. Right: sector sinks. Total Net Flow: <span className={totalNetFlow>=0?'text-green-400':'text-red-400'}>{totalNetFlow.toFixed(2)}</span></div>
-            </div>
           )}
         </div>
       )}
       <div className="mt-3 text-[10px] text-gray-500">
-        <span>Methodology: Sector avg = mean of % changes. AI Top = composite (momentum/RS). Scatter axes 0-100. Net flow derived from qualitative labels.</span>
+        <span>Methodology: Sector avg = mean of % changes. AI Top = composite (momentum/RS). Scatter axes 0-100.</span>
       </div>
     </div>
   );

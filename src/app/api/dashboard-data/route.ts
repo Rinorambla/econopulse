@@ -4,10 +4,14 @@ export const maxDuration = 60;
 
 import { NextResponse, NextRequest } from 'next/server';
 import { getTiingoMarketData } from '@/lib/tiingo';
-import { getYahooQuotes } from '@/lib/yahooFinance';
-import { marketCache, portfolioCache, getCacheKey, formatCacheStatus } from '@/lib/cache';
-import { SP500_ALL_SYMBOLS } from '@/lib/sp500-stocks';
+import { fetchSessionQuotes, type SessionQuote } from '@/lib/session-quotes';
+import { marketCache, getCacheKey } from '@/lib/cache';
+import { getClientIp, rateLimit, rateLimitHeaders } from '@/lib/rate-limit';
+import { SP500_ALL_SYMBOLS, SP500_SECTORS } from '@/lib/sp500-stocks';
 
+// One instrument of the screener. Every figure is either reported by the feed
+// for the regular session or computed from those figures with a fixed formula;
+// a field is left out when its inputs are missing, never filled with a guess.
 interface MarketDataItem {
   ticker: string;
   name: string;
@@ -16,37 +20,35 @@ interface MarketDataItem {
   performance: string;
   volume: string;
   rawVolume?: number;
+  /** Position against the 50- and 200-day averages; '' when they are not available. */
   trend: string;
+  /** Where the last price sits in the session's range; '' when there is no range. */
   demandSupply: string;
-  optionsSentiment: string;
-  gammaRisk: string;
-  unusualAtm: string;
-  unusualOtm: string;
-  otmSkew: string;
-  intradayFlow: string;
-  putCallRatio: string;
   sector: string;
   direction?: string;
   category?: string; // Core / Factor / Thematic / Commodity / International / Crypto / Forex / LargeCap
-  // Added AI signal enrichment (deterministic, no randomness)
+  previousClose?: number;
+  dayHigh?: number;
+  dayLow?: number;
+  /** 0 = at the session low, 1 = at the session high. */
+  rangePosition?: number;
+  /** Average daily volume over three months. */
+  avgVolume?: number;
+  /** Session volume ÷ average daily volume. */
+  relVolume?: number;
+  ma50?: number;
+  ma200?: number;
   aiSignal?: {
-    momentum: number;          // 0-100 scaled intraday momentum score
+    momentum: number;          // 0-100, today's change confirmed by relative volume
     relativeStrength: number;  // 0-100 percentile vs universe
     volatility: 'Low'|'Normal'|'High'|'Extreme';
-    breakout: boolean;         // basic breakout condition
+    breakout: boolean;
     meanReversion: 'Overbought'|'Oversold'|'Neutral';
     compositeScore: number;    // 0-100 composite
     label: 'STRONG BUY'|'BUY'|'HOLD'|'SELL'|'STRONG SELL';
-    rationale: string;         // short explanation string
+    rationale: string;
     version: string;           // version tag for methodology tracking
   };
-}
-
-// Memory cleanup utility
-function forceGarbageCollection() {
-  if (global.gc) {
-    global.gc();
-  }
 }
 
 // Request timeout wrapper
@@ -184,380 +186,204 @@ function buildUniverse(scope: string, limit?: number) {
   return uniq.slice(0, appliedLimit);
 }
 
-// Parsed per-request universe (decided inside handler)
-let REQUESTED_UNIVERSE: string[] = [];
-
-// Crypto & Forex sets (kept small to avoid latency spikes); can be toggled by query later
+// Crypto and FX rows keep their plain tickers; the feed has its own notation for them.
 const CRYPTO_SYMBOLS: string[] = ['BTCUSD','ETHUSD','SOLUSD','XRPUSD'];
 const FOREX_PAIRS: string[] = ['EURUSD','GBPUSD','USDJPY','USDCHF','USDCAD'];
 
-// Cache and performance optimization
+type Kind = 'equity' | 'crypto' | 'forex';
+interface Instrument { ticker: string; feed: string; kind: Kind }
 
-export async function GET(req: NextRequest) {
-  const startTime = Date.now();
-  
-  console.log('\n🚀 Dashboard API called');
-  
-  try {
-    const url = new URL(req.url);
-    const scope = (url.searchParams.get('scope') || 'core').toLowerCase(); // core | full
-    const limitParam = url.searchParams.get('limit');
-    const limit = limitParam ? parseInt(limitParam,10) : undefined;
-    const includeCrypto = url.searchParams.get('crypto') === '1';
-    const includeForex = url.searchParams.get('forex') === '1';
-
-    REQUESTED_UNIVERSE = buildUniverse(scope, limit);
-    console.log(`📦 Universe scope=${scope} size=${REQUESTED_UNIVERSE.length} (limit=${limit||'default'})`);
-    (global as any).__dashboard_request_meta = { scope, size: REQUESTED_UNIVERSE.length, includeCrypto, includeForex };
-
-    // Force garbage collection at start
-    forceGarbageCollection();
-    
-    // Create the request promise  
-    const result = await withTimeout(
-      handleDashboardRequest({ scope, includeCrypto, includeForex }),
-      58000,
-      'Dashboard request'
-    );
-    
-    const duration = Date.now() - startTime;
-    console.log(`✅ Dashboard API completed in ${duration}ms`);
-    
-    return result;
-    
-  } catch (error) {
-    const duration = Date.now() - startTime;
-    console.error(`❌ Dashboard API failed after ${duration}ms:`, error);
-    
-    // Force cleanup on error
-    forceGarbageCollection();
-    
-    // Try to return cached data as fallback
-    const fallbackCacheKey = getCacheKey('market_data_fallback');
-    const fallbackData = marketCache.get(fallbackCacheKey) || [];
-    
-    return NextResponse.json({
-      data: Array.isArray(fallbackData) ? fallbackData.slice(0, 50) : [],
-      economicPortfolios: {},
-      summary: {
-        avgPerformance: '0.00%',
-        totalVolume: '0',
-        bullishCount: 0,
-        bearishCount: 0,
-        marketSentiment: 'Unknown'
-      },
-      lastUpdated: new Date().toISOString(),
-      cacheStatus: 'ERROR_FALLBACK',
-      error: error instanceof Error ? error.message : 'Unknown error'
-    }, { 
-      status: 200,
-      headers: {
-        'Cache-Control': 'no-cache, must-revalidate',
-        'X-Error': 'server-error',
-        'X-Duration': duration.toString()
-      }
-    });
-  }
+function listInstruments(universe: string[], crypto: boolean, forex: boolean): Instrument[] {
+  const out: Instrument[] = universe.map((t) => ({ ticker: t, feed: t.replace('.', '-').toUpperCase(), kind: 'equity' }));
+  if (crypto) for (const t of CRYPTO_SYMBOLS) out.push({ ticker: t, feed: `${t.slice(0, -3)}-USD`, kind: 'crypto' });
+  if (forex) for (const t of FOREX_PAIRS) out.push({ ticker: t, feed: `${t}=X`, kind: 'forex' });
+  return out;
 }
 
-interface DashboardParams { scope: string; includeCrypto: boolean; includeForex: boolean; }
-async function handleDashboardRequest(params: DashboardParams) {
-  const { scope, includeCrypto, includeForex } = params;
-  // Check advanced cache first
-  const marketCacheKey = getCacheKey('market_data', { symbols: REQUESTED_UNIVERSE.length, scope });
-  const cachedMarketData = marketCache.get(marketCacheKey);
-  
-  if (cachedMarketData) {
-    console.log('⚡ Using cached market data');
-    console.log(formatCacheStatus(marketCache, 'Market Cache'));
-    
-    return NextResponse.json({
-      data: cachedMarketData,
-      economicPortfolios: getEconomicPortfolios(),
-      summary: {
-        avgPerformance: calculateAveragePerformance(cachedMarketData),
-        totalVolume: calculateTotalVolume(cachedMarketData),
-        bullishCount: cachedMarketData.filter((item: any) => parseFloat(item.performance) > 0).length,
-        bearishCount: cachedMarketData.filter((item: any) => parseFloat(item.performance) < 0).length,
-        marketSentiment: getMarketSentiment(cachedMarketData)
-      },
-      lastUpdated: new Date().toISOString(),
-      cacheStatus: 'HIT'
-    }, {
-      headers: {
-        'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=1800',
-        'X-Cache-Status': 'HIT',
-        'CDN-Cache-Control': 'public, s-maxage=3600'
-      }
-    });
-  }
+interface Snapshot {
+  rows: MarketDataItem[];
+  /** When the quotes were read from the feed. */
+  fetchedAt: string;
+  /** State of the US equity session the rows describe, and its last trade. */
+  session: { state: 'open' | 'closed'; lastTrade: string | null };
+  /** False when the primary feed was down and only price, change and volume could be filled in. */
+  complete: boolean;
+}
 
-  console.log('🔄 Fetching fresh data from Tiingo (equities/etfs)... universe size', REQUESTED_UNIVERSE.length);
-  if (REQUESTED_UNIVERSE.length > 1500) {
-    console.warn('⚠️ Requested universe too large, trimming for safety');
-    REQUESTED_UNIVERSE = REQUESTED_UNIVERSE.slice(0, 1500);
-  }
-  const tiingoData = await withTimeout(
-    getTiingoMarketData(REQUESTED_UNIVERSE),
-    50000,
-    'Tiingo market data fetch'
-  );
+const SNAPSHOT_TTL = 60_000;
+const DEGRADED_TTL = 5 * 60_000;
+const LAST_GOOD_TTL = 60 * 60_000;
+const CDN_CACHE = 'public, s-maxage=60, stale-while-revalidate=120';
 
-  // Yahoo fallback: fill in any tickers Tiingo couldn't return (smaller-caps, ADRs, ETFs)
-  const tiingoGot = new Set((tiingoData || []).map((q: any) => String(q.symbol || '').toUpperCase()));
-  const missing = REQUESTED_UNIVERSE.filter(s => !tiingoGot.has(s.toUpperCase()));
-  if (missing.length > 0) {
-    try {
-      console.log(`🔁 Yahoo fallback for ${missing.length} missing tickers...`);
-      const yahooFill = await withTimeout(
-        getYahooQuotes(missing),
-        30000,
-        'Yahoo fallback'
-      );
-      if (Array.isArray(yahooFill) && yahooFill.length) {
-        let added = 0;
-        for (const yq of yahooFill) {
-          if (!yq || !yq.ticker) continue;
-          const sym = yq.ticker.toUpperCase();
-          if (tiingoGot.has(sym)) continue;
-          tiingoData.push({
-            symbol: sym,
-            price: yq.price ?? 0,
-            change: yq.change ?? 0,
-            changePercent: yq.changePercent ?? 0,
-            volume: yq.volume ?? 0,
-          });
-          tiingoGot.add(sym);
-          added++;
-        }
-        console.log(`✅ Yahoo fallback filled ${added} tickers (total: ${tiingoData.length})`);
-      }
-    } catch (e) {
-      console.warn('⚠️ Yahoo fallback failed (non-blocking):', (e as any)?.message);
-    }
-  }
+// Concurrent requests on a cold cache share one fetch.
+const inflight = new Map<string, Promise<Snapshot>>();
 
-  // Optionally extend with crypto & forex (best-effort; failures are ignored to keep core fast)
-  let cryptoData: any[] = [];
-  let forexData: any[] = [];
-  if (includeCrypto || includeForex) {
-    try {
-      const { getTiingoCrypto, getTiingoForex } = await import('@/lib/tiingo');
-      if (includeCrypto) cryptoData = await withTimeout(getTiingoCrypto(CRYPTO_SYMBOLS), 12000, 'Crypto fetch');
-      if (includeForex) forexData = await withTimeout(getTiingoForex(FOREX_PAIRS), 12000, 'Forex fetch');
-    } catch (e) {
-      console.warn('⚠️  Crypto/Forex extension failed (non-blocking):', e);
-    }
-  }
-  
-  if (!tiingoData || tiingoData.length === 0) {
-    console.warn('⚠️  No data received from Tiingo');
-    return NextResponse.json({ 
-      data: [], 
-      economicPortfolios: {},
-      summary: {
-        avgPerformance: '0.00%',
-        totalVolume: '0',
-        bullishCount: 0,
-        bearishCount: 0,
-        marketSentiment: 'Neutral'
-      },
-      lastUpdated: new Date().toISOString(),
-      cacheStatus: 'MISS'
-    });
-  }
-
-  console.log('🎯 First Tiingo data item:', JSON.stringify(tiingoData[0], null, 2));
-
-  // Pre-compute volume statistics for relative-volume ranking
-  const allVolumes = tiingoData.map((item: any) => item.volume || 0).sort((a: number, b: number) => a - b);
-
-  const dashboardData: MarketDataItem[] = tiingoData.map((item: any) => {
-    const perf = item.changePercent || 0; // already a percentage (e.g. 1.5 for 1.5%)
-    const performanceStr = perf.toFixed(2) + '%';
-    const sector = getSectorForTicker(item.symbol);
-    const vol = item.volume || 0;
-    const price = item.price || 0;
-    const sym = item.symbol || '';
-    const volPct = volPercentile(vol, allVolumes);
-    
-    return {
-      ticker: sym,
-      name: getTickerName(sym),
-      price: price.toFixed(2),
-      change: (item.change || 0).toFixed(2),
-      performance: performanceStr,
-      volume: formatVolume(vol),
-      rawVolume: vol,
-      trend: getTrend(perf, volPct),
-      demandSupply: getDemandSupply(perf, volPct, sym),
-      optionsSentiment: getOptionsSentiment(perf, volPct, sym),
-      gammaRisk: getGammaRisk(perf, volPct, sym),
-      unusualAtm: getUnusualActivity(perf, volPct, 'ATM', sym),
-      unusualOtm: getUnusualActivity(perf, volPct, 'OTM', sym),
-      otmSkew: getOTMSkew(perf, volPct, sym),
-      intradayFlow: getIntradayFlow(perf, volPct, sym),
-      putCallRatio: getPutCallRatio(perf, volPct, price, sym),
-      sector: sector,
-      direction: perf >= 0 ? 'up' : 'down',
-      category: deriveCategory(sym)
-    };
-  });
-
-  // Append crypto
-  if (cryptoData && cryptoData.length) {
-    for (const c of cryptoData) {
-      if (!c) continue;
-      const cPerf = (c.changePercent) || 0;
-      const perfStr = cPerf.toFixed(2) + '%';
-      const cVol = c.volume || 0;
-      const cSym = c.symbol || '';
-      dashboardData.push({
-        ticker: cSym,
-        name: cSym.replace('USD','').toUpperCase() + ' / USD',
-        price: (c.price || 0).toFixed(2),
-        change: (c.change || 0).toFixed(2),
-        performance: perfStr,
-        volume: formatVolume(cVol),
-        rawVolume: cVol,
-        trend: getTrend(cPerf, 50),
-        demandSupply: getDemandSupply(cPerf, 50, cSym),
-        optionsSentiment: getOptionsSentiment(cPerf, 50, cSym),
-        gammaRisk: getGammaRisk(cPerf, 50, cSym),
-        unusualAtm: getUnusualActivity(cPerf, 50, 'ATM', cSym),
-        unusualOtm: getUnusualActivity(cPerf, 50, 'OTM', cSym),
-        otmSkew: getOTMSkew(cPerf, 50, cSym),
-        intradayFlow: getIntradayFlow(cPerf, 50, cSym),
-        putCallRatio: getPutCallRatio(cPerf, 50, c.price || 100, cSym),
-        sector: 'Cryptocurrency',
-        direction: cPerf >= 0 ? 'up' : 'down',
-        category: 'Crypto'
-      });
-    }
-  }
-  // Append forex (treat as low-vol instruments; some fields neutral)
-  if (forexData && forexData.length) {
-    for (const f of forexData) {
-      if (!f) continue;
-      // Forex quote lacks changePercent in our simplified object; set 0 for now (future: compute via previous mid)
-      const perf = '0.00%';
-      dashboardData.push({
-        ticker: f.symbol,
-        name: f.symbol.replace(/([A-Z]{3})([A-Z]{3})/, '$1/$2'),
-        price: (f.price || 0).toFixed(5),
-        change: '0.00',
-        performance: perf,
-        volume: '—',
-        trend: 'Down',
-        demandSupply: 'Moderate Supply',
-        optionsSentiment: 'Neutral Flow',
-        gammaRisk: 'Low',
-        unusualAtm: 'Low',
-        unusualOtm: 'Low',
-        otmSkew: 'Neutral',
-        intradayFlow: 'Delta Neutral',
-        putCallRatio: '1.00',
-        sector: 'Forex',
-        direction: 'up',
-        category: 'Forex'
-      });
-    }
-  }
-
-  // === AI Signal Enrichment (multi-factor with volume weighting) ===
-  // Compute strength scores blending performance + relative volume
-  const strengthScores = dashboardData.map(d => {
-    const p = parseFloat(d.performance);
-    const rv = d.rawVolume || 0;
-    const vp = volPercentile(rv, allVolumes);
-    // Strength = perf direction amplified by relative volume
-    return p * (1 + (vp - 50) / 200);
-  });
-  const sortedStrength = [...strengthScores].sort((a, b) => a - b);
-  const strengthPctl = (v: number) => {
-    if (sortedStrength.length <= 1) return 50;
-    // Binary search for approximate position (avoids indexOf tie bugs)
-    let lo = 0, hi = sortedStrength.length - 1;
-    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (sortedStrength[mid] <= v) lo = mid; else hi = mid - 1; }
-    return +(lo / (sortedStrength.length - 1) * 100).toFixed(1);
+function toRow(inst: Instrument, q: SessionQuote): MarketDataItem {
+  const digits = inst.kind === 'forex' ? (q.price >= 20 ? 3 : 5) : q.price < 1 ? 4 : 2;
+  const position = rangePosition(q.price, q.dayLow, q.dayHigh);
+  const relVolume = q.volume != null && q.avgVolume != null ? q.volume / q.avgVolume : null;
+  const listed = getTickerName(inst.ticker);
+  const name =
+    inst.kind === 'crypto' ? `${inst.ticker.slice(0, -3)} / USD`
+    : inst.kind === 'forex' ? `${inst.ticker.slice(0, 3)}/${inst.ticker.slice(3)}`
+    : listed !== inst.ticker ? listed : q.name || inst.ticker;
+  return {
+    ticker: inst.ticker,
+    name,
+    price: q.price.toFixed(digits),
+    change: q.change.toFixed(digits),
+    performance: q.changePercent.toFixed(2) + '%',
+    volume: q.volume != null ? formatVolume(q.volume) : '—',
+    rawVolume: q.volume ?? undefined,
+    trend: trendOf(q.price, q.ma50, q.ma200),
+    demandSupply: demandSupplyOf(position),
+    sector: inst.kind === 'crypto' ? 'Cryptocurrency' : inst.kind === 'forex' ? 'Forex' : sectorOf(inst.ticker, q.quoteType),
+    direction: q.change >= 0 ? 'up' : 'down',
+    category: inst.kind === 'crypto' ? 'Crypto' : inst.kind === 'forex' ? 'Forex' : deriveCategory(inst.ticker),
+    previousClose: q.previousClose ?? undefined,
+    dayHigh: q.dayHigh ?? undefined,
+    dayLow: q.dayLow ?? undefined,
+    rangePosition: position != null ? +position.toFixed(3) : undefined,
+    avgVolume: q.avgVolume ?? undefined,
+    relVolume: relVolume != null ? +relVolume.toFixed(2) : undefined,
+    ma50: q.ma50 ?? undefined,
+    ma200: q.ma200 ?? undefined,
   };
-  const versionTag = 'ai-signal-v2-2026-03';
-  dashboardData.forEach((d: MarketDataItem, idx: number) => {
-    const perf = parseFloat(d.performance);
-    const rv = d.rawVolume || 0;
-    const vp = volPercentile(rv, allVolumes);
-    // Momentum: perf mapped to 0..100, volume-confirmed
-    const baseMom = Math.max(0, Math.min(100, ((perf + 5) / 10) * 100));
-    const volBoost = (vp - 50) / 100 * 15; // ±7.5 from volume
-    const momentum = Math.max(0, Math.min(100, baseMom + (perf > 0 ? volBoost : -volBoost)));
-    const relativeStrength = strengthPctl(strengthScores[idx]);
-    const absPerf = Math.abs(perf);
-    const volatility: 'Low'|'Normal'|'High'|'Extreme' = absPerf < 0.5 ? 'Low' : absPerf < 1.5 ? 'Normal' : absPerf < 3 ? 'High' : 'Extreme';
-    const breakout = perf > 2.5 && vp > 40;
-    const meanReversion: 'Overbought'|'Oversold'|'Neutral' = perf > 3 ? 'Overbought' : perf < -3 ? 'Oversold' : 'Neutral';
-    // Composite: blend momentum, RS, and volume conviction
-    let composite = 0.4 * momentum + 0.4 * relativeStrength + 0.2 * vp;
-    if (volatility === 'Extreme') composite *= 0.9;
-    composite = Math.round(composite);
-    let label: 'STRONG BUY'|'BUY'|'HOLD'|'SELL'|'STRONG SELL';
-    if (composite >= 80) label = 'STRONG BUY';
-    else if (composite >= 60) label = 'BUY';
-    else if (composite >= 40) label = 'HOLD';
-    else if (composite >= 20) label = 'SELL';
-    else label = 'STRONG SELL';
-    const rationaleParts: string[] = [];
-    rationaleParts.push(`Perf ${perf.toFixed(2)}% (RS ${relativeStrength.toFixed(0)})`);
-    if (breakout) rationaleParts.push('Breakout');
-    if (meanReversion === 'Overbought') rationaleParts.push('Overbought');
-    if (meanReversion === 'Oversold') rationaleParts.push('Oversold');
-    rationaleParts.push(`Vol ${volatility}`);
-    d.aiSignal = {
-      momentum: +momentum.toFixed(1),
-      relativeStrength: +relativeStrength.toFixed(1),
-      volatility,
-      breakout,
-      meanReversion,
-      compositeScore: composite,
-      label,
-      rationale: rationaleParts.join(' | '),
-      version: versionTag
-    };
-  });
+}
 
-  // Store in cache
-  marketCache.set(marketCacheKey, dashboardData);
-  
-  // Also store as fallback cache
-  const fallbackData = dashboardData.slice(0, 100);
-  const fallbackCacheKey = getCacheKey('market_data_fallback');
-  marketCache.set(fallbackCacheKey, fallbackData);
-  
-  // Force cleanup after successful processing
-  forceGarbageCollection();
-  
-  return NextResponse.json({
-    data: dashboardData,
-    economicPortfolios: getEconomicPortfolios(),
-    summary: {
-      avgPerformance: calculateAveragePerformance(dashboardData),
-      totalVolume: calculateTotalVolume(dashboardData),
-      bullishCount: dashboardData.filter(item => parseFloat(item.performance) > 0).length,
-      bearishCount: dashboardData.filter(item => parseFloat(item.performance) < 0).length,
-      marketSentiment: getMarketSentiment(dashboardData)
+// Used only while the primary feed is unreachable: last price, change and volume.
+function toFallbackRow(item: any): MarketDataItem | null {
+  const ticker = String(item?.symbol || '').toUpperCase();
+  const price = Number(item?.price);
+  if (!ticker || !(price > 0)) return null;
+  const change = Number(item.change) || 0;
+  const volume = Number(item.volume) || 0;
+  return {
+    ticker,
+    name: getTickerName(ticker),
+    price: price.toFixed(price < 1 ? 4 : 2),
+    change: change.toFixed(2),
+    performance: (Number(item.changePercent) || 0).toFixed(2) + '%',
+    volume: volume > 0 ? formatVolume(volume) : '—',
+    rawVolume: volume > 0 ? volume : undefined,
+    trend: '',
+    demandSupply: '',
+    sector: sectorOf(ticker, null),
+    direction: change >= 0 ? 'up' : 'down',
+    category: deriveCategory(ticker),
+  };
+}
+
+async function loadSnapshot(universe: string[], crypto: boolean, forex: boolean): Promise<Snapshot> {
+  const list = listInstruments(universe, crypto, forex);
+  const quotes = await fetchSessionQuotes(list.map((i) => i.feed));
+
+  const rows: MarketDataItem[] = [];
+  for (const inst of list) {
+    const q = quotes.get(inst.feed);
+    if (q) rows.push(toRow(inst, q));
+  }
+
+  let complete = true;
+  if (rows.length < list.length / 2) {
+    complete = false;
+    const have = new Set(rows.map((r) => r.ticker));
+    const missing = universe.filter((t) => !have.has(t));
+    console.warn(`dashboard-data: primary feed returned ${rows.length}/${list.length} quotes, filling ${missing.length} from the fallback feed`);
+    const fallback = await withTimeout(getTiingoMarketData(missing), 45000, 'Fallback quotes').catch(() => [] as any[]);
+    for (const item of fallback || []) {
+      const row = toFallbackRow(item);
+      if (row && !have.has(row.ticker)) { rows.push(row); have.add(row.ticker); }
+    }
+  }
+
+  addSignals(rows);
+
+  // The US equity session sets the clock of the page; crypto and FX trade around it.
+  const equities = list.filter((i) => i.kind === 'equity').map((i) => quotes.get(i.feed)).filter((q): q is SessionQuote => !!q);
+  const reference = quotes.get('SPY') || equities[0];
+  const lastTrade = equities.reduce((max, q) => Math.max(max, q.marketTime ?? 0), 0);
+  return {
+    rows,
+    fetchedAt: new Date().toISOString(),
+    session: {
+      state: reference?.marketState === 'REGULAR' ? 'open' : 'closed',
+      lastTrade: lastTrade ? new Date(lastTrade).toISOString() : null,
     },
-    lastUpdated: new Date().toISOString(),
-    cacheStatus: 'MISS',
+    complete,
+  };
+}
+
+export async function GET(req: NextRequest) {
+  const rl = rateLimit(`dashboard-data:${getClientIp(req as unknown as Request)}`, 60, 60_000);
+  if (!rl.ok) return NextResponse.json({ error: 'rate_limited' }, { status: 429, headers: rateLimitHeaders(rl) });
+
+  const startTime = Date.now();
+  const url = new URL(req.url);
+  const scope = (url.searchParams.get('scope') || 'core').toLowerCase(); // core | full
+  const limitParam = url.searchParams.get('limit');
+  const limit = limitParam ? parseInt(limitParam, 10) : undefined;
+  const includeCrypto = url.searchParams.get('crypto') === '1';
+  const includeForex = url.searchParams.get('forex') === '1';
+  const universe = buildUniverse(scope, limit).slice(0, 1500);
+  const key = getCacheKey('market_data', { scope, symbols: universe.length, crypto: includeCrypto, forex: includeForex });
+
+  let snapshot: Snapshot | null = marketCache.get(key);
+  let cacheStatus = 'HIT';
+  if (!snapshot) {
+    cacheStatus = 'MISS';
+    // After a failed load the feeds are left alone for a minute instead of being retried by every request.
+    const downKey = `${key}|down`;
+    if (!marketCache.get(downKey)) {
+      try {
+        let pending = inflight.get(key);
+        if (!pending) {
+          pending = loadSnapshot(universe, includeCrypto, includeForex).finally(() => inflight.delete(key));
+          inflight.set(key, pending);
+        }
+        const fresh = await withTimeout(pending, 55000, 'Dashboard request');
+        if (fresh.rows.length) {
+          snapshot = fresh;
+          marketCache.set(key, fresh, fresh.complete ? SNAPSHOT_TTL : DEGRADED_TTL);
+          if (fresh.complete) marketCache.set(`${key}|last`, fresh, LAST_GOOD_TTL);
+        } else {
+          marketCache.set(downKey, true, SNAPSHOT_TTL);
+        }
+      } catch (error) {
+        console.error(`dashboard-data failed after ${Date.now() - startTime}ms:`, error);
+        marketCache.set(downKey, true, SNAPSHOT_TTL);
+      }
+    }
+    // Nothing fresh: the last complete snapshot, stamped with the time it was actually read.
+    if (!snapshot) {
+      snapshot = marketCache.get(`${key}|last`);
+      cacheStatus = snapshot ? 'STALE' : 'EMPTY';
+    }
+  }
+
+  const rows = snapshot?.rows ?? [];
+  const cacheable = !!snapshot && snapshot.complete && cacheStatus !== 'STALE';
+  return NextResponse.json({
+    data: rows,
+    economicPortfolios: getEconomicPortfolios(),
+    summary: summarize(rows),
+    lastUpdated: snapshot?.fetchedAt ?? new Date().toISOString(),
+    session: snapshot?.session ?? null,
+    cacheStatus,
     universe: {
       scope,
-      symbols: REQUESTED_UNIVERSE.length,
+      symbols: universe.length,
       crypto: includeCrypto ? CRYPTO_SYMBOLS.length : 0,
       forex: includeForex ? FOREX_PAIRS.length : 0
     }
   }, {
     headers: {
-      'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=1800',
-      'CDN-Cache-Control': 'public, s-maxage=3600',
-      'Vercel-CDN-Cache-Control': 'public, s-maxage=3600'
+      ...rateLimitHeaders(rl),
+      'Cache-Control': cacheable ? CDN_CACHE : 'no-store',
+      'CDN-Cache-Control': cacheable ? CDN_CACHE : 'no-store',
+      'Vercel-CDN-Cache-Control': cacheable ? CDN_CACHE : 'no-store',
+      'X-Cache-Status': cacheStatus,
+      'X-Duration': String(Date.now() - startTime)
     }
   });
 }
@@ -784,148 +610,122 @@ function formatVolume(volume: number): string {
   return volume.toString();
 }
 
-// --- Multi-factor helpers: use performance, volume percentile, price, and symbol ---
-// Deterministic per-symbol hash for varied but stable output
-function symHash(sym: string): number {
-  let h = 0;
-  for (let i = 0; i < sym.length; i++) { h = ((h << 5) - h) + sym.charCodeAt(i); h |= 0; }
-  return Math.abs(h);
-}
-function symRand(sym: string, idx: number): number {
-  const x = Math.sin(symHash(sym) + idx) * 10000;
-  return x - Math.floor(x); // 0..1
-}
-// Volume percentile via binary search on sorted array
-function volPercentile(vol: number, sorted: number[]): number {
+/** Rank of a value within an ascending list, 0 to 100. */
+function percentileOf(value: number, sorted: number[]): number {
   if (sorted.length <= 1) return 50;
   let lo = 0, hi = sorted.length - 1;
-  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (sorted[mid] <= vol) lo = mid; else hi = mid - 1; }
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (sorted[mid] <= value) lo = mid; else hi = mid - 1; }
   return +(lo / (sorted.length - 1) * 100).toFixed(1);
 }
 
-function getTrend(perf: number, volPct: number): string {
-  // Strong trend requires both move magnitude and volume conviction
-  if (perf > 2 || (perf > 1.2 && volPct > 65)) return 'Strong Up';
-  if (perf > 0) return 'Up';
-  if (perf < -2 || (perf < -1.2 && volPct > 65)) return 'Strong Down';
-  return 'Down';
+// Trend: the price against its 50-day average, and that average against the 200-day one.
+//   Strong Up    price above the 50-day, 50-day above the 200-day
+//   Up           price above the 50-day, 50-day still below the 200-day
+//   Down         price below the 50-day, 50-day still above the 200-day
+//   Strong Down  price below the 50-day, 50-day below the 200-day
+function trendOf(price: number, ma50: number | null, ma200: number | null): string {
+  if (ma50 == null) return '';
+  const above = price >= ma50;
+  if (ma200 == null) return above ? 'Up' : 'Down';
+  if (above) return ma50 >= ma200 ? 'Strong Up' : 'Up';
+  return ma50 < ma200 ? 'Strong Down' : 'Down';
 }
 
-function getDemandSupply(perf: number, volPct: number, sym: string): string {
-  // Combine performance direction with volume intensity
-  const base = symRand(sym, 1) * 0.4 - 0.2; // ±0.2 per symbol
-  const score = perf * 0.6 + (volPct - 50) / 50 * 0.8 + base;
-  if (score > 1.2) return 'High Demand';
-  if (score > 0.15) return 'Moderate Demand';
-  if (score < -1.2) return 'High Supply';
-  if (score < -0.15) return 'Moderate Supply';
-  return perf >= 0 ? 'Moderate Demand' : 'Moderate Supply';
+/** 0 at the session low, 1 at the session high; null when the session has no range yet. */
+function rangePosition(price: number, low: number | null, high: number | null): number | null {
+  if (low == null || high == null || !(high > low)) return null;
+  return Math.max(0, Math.min(1, (price - low) / (high - low)));
 }
 
-function getOptionsSentiment(perf: number, volPct: number, sym: string): string {
-  const base = symRand(sym, 2);
-  const intensity = Math.abs(perf) * 0.5 + volPct / 100 * 0.5;
-  if (perf > 0) {
-    if (intensity > 0.75 && perf > 1.5) return 'FOMO Buying';
-    if (intensity > 0.55) return 'Squeeze Alert';
-    if (intensity > 0.35 || base > 0.7) return 'Stealth Bull';
-    return 'Neutral Flow';
-  } else {
-    if (intensity > 0.75 && perf < -1.5) return 'Stealth Bear';
-    if (intensity > 0.55) return 'Fear Selling';
-    if (intensity > 0.35 || base > 0.7) return 'Put Storm';
-    return 'Neutral Flow';
-  }
+// Demand / supply: which side holds the session, read from where the last price
+// sits between the day's low and high (fifths of the range).
+function demandSupplyOf(position: number | null): string {
+  if (position == null) return '';
+  if (position >= 0.8) return 'High Demand';
+  if (position >= 0.6) return 'Moderate Demand';
+  if (position > 0.4) return 'Balanced';
+  if (position > 0.2) return 'Moderate Supply';
+  return 'High Supply';
 }
 
-function getGammaRisk(perf: number, volPct: number, sym: string): string {
-  const base = symRand(sym, 3) * 0.25;
-  const score = Math.abs(perf) * 0.35 + volPct / 100 * 0.40 + base;
-  if (score > 0.70) return 'High';
-  if (score > 0.40) return 'Medium';
-  return 'Low';
+const SP500_SECTOR_LABEL: Record<string, string> = { Healthcare: 'Health Care', Financial: 'Financial Services', Communication: 'Communication Services' };
+const SP500_SECTOR_OF = new Map<string, string>();
+for (const [sector, symbols] of Object.entries(SP500_SECTORS)) {
+  for (const s of symbols) SP500_SECTOR_OF.set(s, SP500_SECTOR_LABEL[sector] || sector);
 }
 
-function getUnusualActivity(perf: number, volPct: number, type: 'ATM' | 'OTM', sym: string): string {
-  const base = symRand(sym, type === 'ATM' ? 4 : 5);
-  let score: number;
-  if (type === 'ATM') {
-    // ATM unusual is mostly about volume concentration
-    score = volPct / 100 * 0.55 + Math.abs(perf) * 0.15 + base * 0.30;
-  } else {
-    // OTM unusual is about large moves driving speculative flow
-    score = Math.abs(perf) * 0.30 + volPct / 100 * 0.30 + base * 0.40;
-  }
-  if (score > 0.62) return 'High';
-  if (score > 0.38) return 'Medium';
-  return 'Low';
+function sectorOf(ticker: string, quoteType: string | null): string {
+  const listed = getSectorForTicker(ticker);
+  if (listed !== 'Other') return listed;
+  return SP500_SECTOR_OF.get(ticker) || (quoteType === 'ETF' ? 'ETF' : 'Other');
 }
 
-function getOTMSkew(perf: number, volPct: number, sym: string): string {
-  const base = symRand(sym, 6);
-  if (perf > 1.3 && volPct > 35) return 'Call Skew';
-  if (perf > 0.6 && base > 0.55) return 'Call Skew';
-  if (perf < -1.3 && volPct > 35) return 'Put Skew';
-  if (perf < -0.6 && base > 0.55) return 'Put Skew';
-  if (Math.abs(perf) < 0.4 && volPct < 50) return 'Neutral';
-  return base > 0.6 ? (perf > 0 ? 'Call Skew' : 'Put Skew') : 'Neutral';
+function summarize(rows: MarketDataItem[]) {
+  const perfs = rows.map((r) => parseFloat(r.performance)).filter((p) => Number.isFinite(p));
+  const bullish = perfs.filter((p) => p > 0).length;
+  const bearish = perfs.filter((p) => p < 0).length;
+  // Share volume only: crypto volume is quoted in dollars.
+  const shares = rows.reduce((sum, r) => sum + (r.category === 'Crypto' ? 0 : r.rawVolume || 0), 0);
+  return {
+    avgPerformance: (perfs.length ? perfs.reduce((a, b) => a + b, 0) / perfs.length : 0).toFixed(2) + '%',
+    totalVolume: formatVolume(shares),
+    bullishCount: bullish,
+    bearishCount: bearish,
+    marketSentiment: !perfs.length ? 'Neutral' : bullish > bearish * 1.2 ? 'Bullish' : bearish > bullish * 1.2 ? 'Bearish' : 'Neutral'
+  };
 }
 
-function getIntradayFlow(perf: number, volPct: number, sym: string): string {
-  const base = symRand(sym, 7);
-  const conviction = Math.abs(perf) * 0.45 + volPct / 100 * 0.55;
-  if (perf > 0) {
-    if (conviction > 0.70) return 'Gamma Bull';
-    if (conviction > 0.50) return base > 0.4 ? 'Buy to Open' : 'Gamma Bull';
-    if (conviction > 0.30) return base > 0.5 ? 'Call hedging' : 'Buy to Open';
-    return 'Delta Neutral';
-  } else {
-    if (conviction > 0.70) return 'Put selling';
-    if (conviction > 0.50) return base > 0.4 ? 'Hedge Flow' : 'Put selling';
-    if (conviction > 0.30) return base > 0.5 ? 'Hedge Flow' : 'Delta Neutral';
-    return 'Delta Neutral';
-  }
-}
+// === AI signal (multi-factor) ===
+// Today's change, its rank within the universe, and volume conviction: the
+// instrument's volume against its own three-month average, ranked the same way.
+function addSignals(rows: MarketDataItem[]): void {
+  const versionTag = 'ai-signal-v3-2026-12';
+  const perfOf = (d: MarketDataItem) => parseFloat(d.performance) || 0;
+  const relVolumes = rows.map((d) => d.relVolume).filter((v): v is number => v != null).sort((a, b) => a - b);
+  const convictionOf = (d: MarketDataItem) => (d.relVolume != null ? percentileOf(d.relVolume, relVolumes) : 50);
 
-function getPutCallRatio(perf: number, volPct: number, price: number, sym: string): string {
-  // Continuous multi-factor P/C ratio (not bucketed)
-  let ratio = 1.0;
-  // Performance: bullish → lower P/C, bearish → higher
-  ratio -= perf * 0.09;
-  // Volume conviction amplifies the directional signal
-  const volAmp = (volPct - 50) / 250;
-  ratio -= perf > 0 ? volAmp : -volAmp;
-  // Price tier: higher-priced stocks have more institutional hedging
-  if (price > 300) ratio += 0.06;
-  else if (price > 100) ratio += 0.03;
-  else if (price < 20) ratio -= 0.04;
-  // Per-symbol base variation (deterministic)
-  ratio += (symRand(sym, 8) - 0.5) * 0.28;
-  // Index ETFs have more hedging demand
-  const isIdx = ['SPY','QQQ','IWM','DIA','VTI','VOO'].includes(sym);
-  if (isIdx) ratio += 0.10;
-  return Math.max(0.22, Math.min(1.95, ratio)).toFixed(2);
-}
+  // Strength = change amplified by volume conviction
+  const strengthScores = rows.map((d) => perfOf(d) * (1 + (convictionOf(d) - 50) / 200));
+  const sortedStrength = [...strengthScores].sort((a, b) => a - b);
 
-function calculateAveragePerformance(data: any[]): string {
-  const sum = data.reduce((acc, item) => acc + parseFloat(item.performance), 0);
-  return (sum / data.length).toFixed(2) + '%';
-}
-
-function calculateTotalVolume(data: any[]): string {
-  const total = data.reduce((acc, item) => {
-    const volume = parseInt(item.volume.replace(/[BMK]/g, '')) || 0;
-    const multiplier = item.volume.includes('B') ? 1e9 : item.volume.includes('M') ? 1e6 : item.volume.includes('K') ? 1e3 : 1;
-    return acc + (volume * multiplier);
-  }, 0);
-  return formatVolume(total);
-}
-
-function getMarketSentiment(data: any[]): string {
-  const bullish = data.filter(item => parseFloat(item.performance) > 0).length;
-  const bearish = data.filter(item => parseFloat(item.performance) < 0).length;
-  
-  if (bullish > bearish * 1.2) return 'Bullish';
-  if (bearish > bullish * 1.2) return 'Bearish';
-  return 'Neutral';
+  rows.forEach((d, idx) => {
+    const perf = perfOf(d);
+    const vp = convictionOf(d);
+    // Momentum: perf mapped to 0..100, volume-confirmed
+    const baseMom = Math.max(0, Math.min(100, ((perf + 5) / 10) * 100));
+    const volBoost = (vp - 50) / 100 * 15; // ±7.5 from volume
+    const momentum = Math.max(0, Math.min(100, baseMom + (perf > 0 ? volBoost : -volBoost)));
+    const relativeStrength = percentileOf(strengthScores[idx], sortedStrength);
+    const absPerf = Math.abs(perf);
+    const volatility: 'Low'|'Normal'|'High'|'Extreme' = absPerf < 0.5 ? 'Low' : absPerf < 1.5 ? 'Normal' : absPerf < 3 ? 'High' : 'Extreme';
+    const breakout = perf > 2.5 && vp > 40;
+    const meanReversion: 'Overbought'|'Oversold'|'Neutral' = perf > 3 ? 'Overbought' : perf < -3 ? 'Oversold' : 'Neutral';
+    // Composite: blend momentum, RS, and volume conviction
+    let composite = 0.4 * momentum + 0.4 * relativeStrength + 0.2 * vp;
+    if (volatility === 'Extreme') composite *= 0.9;
+    composite = Math.round(composite);
+    let label: 'STRONG BUY'|'BUY'|'HOLD'|'SELL'|'STRONG SELL';
+    if (composite >= 80) label = 'STRONG BUY';
+    else if (composite >= 60) label = 'BUY';
+    else if (composite >= 40) label = 'HOLD';
+    else if (composite >= 20) label = 'SELL';
+    else label = 'STRONG SELL';
+    const rationaleParts: string[] = [];
+    rationaleParts.push(`Perf ${perf.toFixed(2)}% (RS ${relativeStrength.toFixed(0)})`);
+    if (breakout) rationaleParts.push('Breakout');
+    if (meanReversion === 'Overbought') rationaleParts.push('Overbought');
+    if (meanReversion === 'Oversold') rationaleParts.push('Oversold');
+    rationaleParts.push(`Vol ${volatility}`);
+    d.aiSignal = {
+      momentum: +momentum.toFixed(1),
+      relativeStrength: +relativeStrength.toFixed(1),
+      volatility,
+      breakout,
+      meanReversion,
+      compositeScore: composite,
+      label,
+      rationale: rationaleParts.join(' | '),
+      version: versionTag
+    };
+  });
 }

@@ -15,6 +15,11 @@ export async function getYahooCrumb(): Promise<{ crumb: string; cookie: string }
   return inflight;
 }
 
+/** Drops the cached crumb after an auth failure, unless another caller has already renewed it. */
+export function invalidateYahooCrumb(crumb: string): void {
+  if (cache?.crumb === crumb) cache = null;
+}
+
 async function requestYahooCrumb(): Promise<{ crumb: string; cookie: string } | null> {
   try {
     const r1 = await fetch('https://fc.yahoo.com/', {

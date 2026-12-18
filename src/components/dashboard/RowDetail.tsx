@@ -1,7 +1,7 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { DOWN, UP, dexParts, fmtGex, fmtInt, fmtPct, isOptionable, signed, type OptMetrics, type Row } from './model';
+import { DOWN, UP, dexParts, fmtGex, fmtInt, fmtPct, fmtPrice, fmtVolume, isOptionable, priceDigits, signed, type OptMetrics, type Row } from './model';
 import { Logo } from './ScreenerTable';
 
 const KeyLevels = dynamic(() => import('@/components/KeyLevels'), { ssr: false });
@@ -22,15 +22,17 @@ function Stat({ label, value, note }: { label: string; value: React.ReactNode; n
 }
 
 export default function RowDetail({ row, opt, onClose }: { row: Row; opt: OptMetrics | undefined; onClose: () => void }) {
-  const parts = row.perf != null ? dexParts(row.perf, row.trend, row.demandSupply, row.vol ?? 0) : null;
+  const parts = row.perf != null ? dexParts(row.perf, row.trend, row.demandSupply, row.relVolume ?? null) : null;
   const components = parts
     ? [
         { label: 'Change today', value: parts.performance, raw: fmtPct(row.perf ?? 0) },
-        { label: 'Trend', value: parts.trend, raw: row.trend },
-        { label: 'Demand / supply', value: parts.demandSupply, raw: row.demandSupply },
-        { label: 'Volume', value: parts.volume, raw: row.volume || '—' },
+        { label: 'Trend', value: parts.trend, raw: row.trend || 'n/a' },
+        { label: 'Demand / supply', value: parts.demandSupply, raw: row.demandSupply || 'n/a' },
+        { label: 'Volume', value: parts.volume, raw: row.relVolume != null ? `${row.relVolume.toFixed(2)}× average` : 'n/a' },
       ]
     : [];
+  const digits = priceDigits(row);
+  const against = (avg?: number) => (avg && row.priceNum != null ? fmtPct((row.priceNum / avg - 1) * 100, 1) : null);
   const maxAbs = Math.max(...components.map((c) => Math.abs(c.value)), 1);
   const dex = row.dex;
   const gex = opt?.gammaExposure;
@@ -108,6 +110,27 @@ export default function RowDetail({ row, opt, onClose }: { row: Row; opt: OptMet
         </div>
       </div>
 
+      {row.previousClose != null && (
+        <div className="mt-5 grid grid-cols-2 gap-x-4 gap-y-4 border-t border-[#1d232e] pt-4 sm:grid-cols-4">
+          <Stat label="Previous close" value={fmtPrice(row.previousClose, digits)} note={row.changeNum != null ? `Change ${signed(row.changeNum, digits)}` : undefined} />
+          <Stat
+            label="Day range"
+            value={row.dayLow != null && row.dayHigh != null ? `${fmtPrice(row.dayLow, digits)} – ${fmtPrice(row.dayHigh, digits)}` : '—'}
+            note={row.rangePosition != null ? `Last at ${Math.round(row.rangePosition * 100)}% of the range` : undefined}
+          />
+          <Stat
+            label="50-day · 200-day average"
+            value={`${row.ma50 ? fmtPrice(row.ma50, digits) : '—'} · ${row.ma200 ? fmtPrice(row.ma200, digits) : '—'}`}
+            note={against(row.ma50) ? `Last ${against(row.ma50)} · ${against(row.ma200) ?? '—'}` : undefined}
+          />
+          <Stat
+            label="Volume · 3-month average"
+            value={`${row.category === 'Crypto' ? '$' : ''}${row.vol ? fmtVolume(row.vol) : '—'} · ${row.avgVolume ? fmtVolume(row.avgVolume) : '—'}`}
+            note={row.relVolume != null ? `${row.relVolume.toFixed(2)}× average` : undefined}
+          />
+        </div>
+      )}
+
       {live && (
         <div className="mt-5 grid grid-cols-2 gap-x-4 gap-y-4 border-t border-[#1d232e] pt-4 sm:grid-cols-4">
           <Stat label="P/C volume" value={live.putCallRatioVol ?? '—'} note={`P ${fmtInt(live.putVolume)} · C ${fmtInt(live.callVolume)}`} />
@@ -118,8 +141,8 @@ export default function RowDetail({ row, opt, onClose }: { row: Row; opt: OptMet
             note={live.callSkew ?? '—'}
           />
           <Stat
-            label="Source"
-            value={live.oiSource === 'occ' ? 'OCC + Yahoo' : 'Yahoo'}
+            label="Open interest"
+            value={live.oiSource === 'occ' ? 'All expirations' : 'Nearest expirations'}
             note={live.asOf ? `Last trade ${new Date(live.asOf).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}` : '—'}
           />
         </div>

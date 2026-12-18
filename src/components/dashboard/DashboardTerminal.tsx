@@ -21,36 +21,50 @@ const DashboardCharts = dynamic(() => import('@/components/DashboardCharts'), {
 const ImportantNewsPopup = dynamic(() => import('@/components/ImportantNewsPopup'), { ssr: false });
 
 const DATA_URL = '/api/dashboard-data?scope=full&limit=2000&crypto=1&forex=1';
-const REFRESH_MS = 7 * 60 * 1000;
+const REFRESH_MS = 2 * 60 * 1000;
+const SECTOR_WARM_MS = 7 * 60 * 1000;
 const FIELD = 'h-7 rounded-[3px] border-x border-y border-[#232a3a] bg-[#141926] px-2 text-[12px] text-slate-200 placeholder-slate-500 focus:border-indigo-500/60 focus:outline-none focus:ring-1 focus:ring-indigo-500/50';
 
-function AsOf({ iso, stale }: { iso: string; stale: boolean }) {
+interface Session { state: 'open' | 'closed'; lastTrade: string | null }
+
+function AsOf({ iso, stale, session }: { iso: string; stale: boolean; session: Session | null }) {
   const [, tick] = useState(0);
   useEffect(() => { const id = setInterval(() => tick((n) => n + 1), 30000); return () => clearInterval(id); }, []);
   const t = new Date(iso);
   if (Number.isNaN(t.getTime())) return null;
   const mins = Math.max(0, Math.round((Date.now() - t.getTime()) / 60000));
   const age = mins < 1 ? 'just now' : mins < 60 ? `${mins} min ago` : `${Math.floor(mins / 60)} h ${mins % 60} min ago`;
+  const read = t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  // Outside regular hours the equity rows are the last completed session, named by its New York date.
+  const closed = session?.state === 'closed' && session.lastTrade
+    ? new Date(session.lastTrade).toLocaleDateString('en-US', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'America/New_York' })
+    : null;
   return (
     <span
-      data-tip={stale ? 'The last refresh did not go through.\nShowing the previous data; it will retry on its own.' : 'When this data was produced.\nIt refreshes on its own every few minutes.'}
+      data-tip={stale
+        ? 'The last refresh did not go through.\nShowing the previous data; it will retry on its own.'
+        : closed
+          ? `US markets are closed: stocks and ETFs show the regular session of ${closed}.\nPre-market and after-hours trades are not mixed in. Crypto and FX keep updating.`
+          : 'When these quotes were read.\nThey refresh on their own every two minutes.'}
       className={`hidden whitespace-nowrap text-[11px] tabular-nums sm:inline ${stale ? 'text-amber-300' : 'text-slate-500'}`}
     >
-      As of {t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · {age}
+      {closed ? `Session of ${closed} · read ${read}` : `As of ${read} · ${age}`}
     </span>
   );
 }
 
 const GUIDE: Array<{ term: string; name: string; text: string }> = [
-  { term: 'Trend', name: 'Today’s move', text: 'Up or down on the session; “strong” when the move is beyond 2%, or beyond 1.2% on heavy volume. It describes one session, not a multi-week trend.' },
-  { term: 'D/S', name: 'Demand / supply', text: 'An estimate built from today’s price change and how the volume compares with the rest of the universe. It is not order-book or tape data.' },
-  { term: 'DEX', name: 'Directional Exposure Index', text: `A score from ${MINUS}100 to +100 that combines today’s change, trend, demand / supply and volume. Above +20 the pressure is to the upside, below ${MINUS}20 to the downside. Open a row to see the four parts.` },
+  { term: 'Last · Chg %', name: 'Price and change', text: 'The last trade of the regular session and its change on the previous close. Before the open and after the close the table shows the completed session: pre-market and after-hours trades are not mixed in.' },
+  { term: 'Volume', name: 'Session volume', text: 'Shares traded in the session across all exchanges and, below it, the multiple of the 3-month average daily volume. While the market is open the multiple compares the volume so far with a full average day.' },
+  { term: 'Trend', name: 'Moving-average trend', text: 'The last price against its 50-day average, and that average against the 200-day one. Strong up: price above the 50-day, and the 50-day above the 200-day. Up: price above the 50-day only. Down and strong down are the mirror cases. Hover a cell for both averages.' },
+  { term: 'D/S', name: 'Demand / supply', text: 'Where the last price sits between today’s low and high, in fifths. The top fifth is high demand (buyers held the session), the bottom fifth high supply, the middle fifth balanced. Hover a cell for the exact position.' },
+  { term: 'DEX', name: 'Directional Exposure Index', text: `A score from ${MINUS}100 to +100 that adds up today’s change, the trend, demand / supply and volume against its 3-month average. Above +20 the pressure is to the upside, below ${MINUS}20 to the downside. Open a row to see the four parts.` },
   { term: 'Opt Flow', name: 'Options flow', text: 'Volume balance from P/C Vol: Heavy Calls (≤ 0.5), Call Bias (≤ 0.8), Balanced, Put Bias (≥ 1.2), Heavy Puts (≥ 1.6).' },
-  { term: 'P/C Vol · P/C OI', name: 'Put / call ratios', text: 'P/C Vol is put ÷ call volume of the latest session on the nearest expirations. P/C OI is put ÷ call open interest on every listed expiration (OCC). Below 0.8 is call-heavy, above 1.3 put-heavy. The bar under each figure shows the call share in green and the put share in red.' },
+  { term: 'P/C Vol · P/C OI', name: 'Put / call ratios', text: 'P/C Vol is put ÷ call volume of the latest session on the nearest expirations. P/C OI is put ÷ call open interest on every listed expiration. Below 0.8 is call-heavy, above 1.3 put-heavy. The bar under each figure shows the call share in green and the put share in red.' },
   { term: 'GEX', name: 'Gamma exposure', text: 'Net dealer gamma in dollars per 1% move, from open interest across all listed expirations (calls +, puts −). Positive: dealers sell rallies and buy dips, which dampens moves. Negative: dealers chase the move, which widens swings.' },
   { term: 'Skew', name: '25-delta skew', text: `25Δ put IV minus 25Δ call IV, in volatility points, on the expiration closest to 30 days. Above +3 is put skew (downside protection is expensive); below ${MINUS}1 is call skew (upside calls are bid).` },
   { term: 'Unus. ATM · Unus. OTM', name: 'Unusual activity', text: 'Session volume ÷ open interest for at-the-money strikes (within 2%) and out-of-the-money strikes (beyond 5%). 1.00 or more means volume at or above open interest, a sign of new positions; 0.40 or more is medium.' },
-  { term: 'AI Score', name: 'Composite score', text: 'A 0 to 100 score that blends momentum, relative strength within the universe and volume. Hover a score for its parts.' },
+  { term: 'AI Score', name: 'Composite score', text: 'A 0 to 100 score that blends today’s momentum, its rank within the universe and volume conviction (volume against the instrument’s own 3-month average). Hover a score for its parts.' },
 ];
 
 export default function DashboardTerminal() {
@@ -58,6 +72,7 @@ export default function DashboardTerminal() {
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [lastUpdated, setLastUpdated] = useState('');
+  const [session, setSession] = useState<Session | null>(null);
   const [vix, setVix] = useState<Vix | null>(null);
 
   const [search, setSearch] = useState('');
@@ -88,16 +103,18 @@ export default function DashboardTerminal() {
 
   // ── Data ───────────────────────────────────────────────────────────────────
 
+  const sectorsWarmedAt = useRef(0);
   const load = useCallback(async () => {
     try {
-      // A cold cache on the server can take most of a minute to fill.
       const res = await fetch(DATA_URL, { cache: 'no-store', signal: AbortSignal.timeout(45000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json: { data?: MarketData[]; lastUpdated?: string } = await res.json();
+      const json: { data?: MarketData[]; lastUpdated?: string; session?: Session | null; cacheStatus?: string } = await res.json();
       if (!Array.isArray(json.data) || !json.data.length) throw new Error('empty');
       setData(json.data);
       setLastUpdated(json.lastUpdated || new Date().toISOString());
-      setFailed(false);
+      setSession(json.session ?? null);
+      // The server fell back to its previous snapshot: say so rather than pass it off as fresh.
+      setFailed(json.cacheStatus === 'STALE');
     } catch {
       // Whatever is on screen stays; the header says the refresh did not go through.
       setFailed(true);
@@ -105,7 +122,10 @@ export default function DashboardTerminal() {
       setLoading(false);
     }
     // Keeps the weekly and monthly sector snapshots warm, as before; not awaited.
-    for (const period of ['weekly', 'monthly']) fetch(`/api/sector-performance?period=${period}`, { cache: 'no-store' }).catch(() => {});
+    if (Date.now() - sectorsWarmedAt.current >= SECTOR_WARM_MS) {
+      sectorsWarmedAt.current = Date.now();
+      for (const period of ['weekly', 'monthly']) fetch(`/api/sector-performance?period=${period}`, { cache: 'no-store' }).catch(() => {});
+    }
   }, []);
 
   const loadVix = useCallback(async () => {
@@ -301,7 +321,7 @@ export default function DashboardTerminal() {
 
   const right = (
     <>
-      {lastUpdated && <AsOf iso={lastUpdated} stale={failed} />}
+      {lastUpdated && <AsOf iso={lastUpdated} stale={failed} session={session} />}
       <button
         onClick={() => setShowGuide(true)}
         className="inline-flex h-7 items-center gap-1.5 rounded-[3px] border-x border-y border-[#232a3a] px-2.5 text-[11px] text-slate-300 transition-colors hover:border-slate-500 hover:text-white"

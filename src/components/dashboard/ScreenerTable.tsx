@@ -2,7 +2,7 @@
 
 import { memo } from 'react';
 import {
-  DOWN, MINUS, UP, dsRank, fmtGex, fmtInt, fmtPct, fmtPrice, fmtVolume, signed, toneOf, trendRank,
+  DOWN, MINUS, UP, dsRank, fmtGex, fmtInt, fmtPct, fmtPrice, fmtVolume, priceDigits, signed, toneOf, trendRank,
   type OptMetrics, type Row,
 } from './model';
 
@@ -13,7 +13,7 @@ interface Col { k: string; l: string; t?: string; align?: 'right'; sortable?: bo
 
 export const GROUPS: Array<{ label: string; span: number }> = [
   { label: 'Price', span: 3 },
-  { label: 'Session', span: 3 },
+  { label: 'Direction', span: 3 },
   { label: 'Options positioning', span: 7 },
   { label: 'Score', span: 1 },
 ];
@@ -23,13 +23,13 @@ export const GROUPS: Array<{ label: string; span: number }> = [
 export const COLS: Col[] = [
   { k: 'price', l: 'Last', align: 'right', w: 'min-w-[100px]' },
   { k: 'spark', l: '1M', sortable: false, t: 'Daily closes of the last month', w: 'min-w-[70px]' },
-  { k: 'volume', l: 'Volume', align: 'right', t: 'Shares traded this session', w: 'min-w-[62px]' },
-  { k: 'trend', l: 'Trend', first: true, t: 'Today’s move. Strong: beyond 2%, or beyond 1.2% on heavy volume', w: 'min-w-[86px]' },
-  { k: 'demandSupply', l: 'D/S', t: 'Demand / supply estimate from today’s change and relative volume', w: 'min-w-[50px]' },
+  { k: 'volume', l: 'Volume', align: 'right', t: 'Volume of the session and, below it, the multiple of the 3-month daily average', w: 'min-w-[62px]' },
+  { k: 'trend', l: 'Trend', first: true, t: 'Price against its 50-day average, and that average against the 200-day', w: 'min-w-[86px]' },
+  { k: 'demandSupply', l: 'D/S', t: 'Demand / supply: where the last price sits in today’s range', w: 'min-w-[50px]' },
   { k: 'dex', l: 'DEX', align: 'right', t: `Directional Exposure Index, ${MINUS}100 to +100`, w: 'min-w-[84px]' },
   { k: 'optionsSentiment', l: 'Opt Flow', first: true, t: 'Call vs put volume balance of the latest session', w: 'min-w-[86px]' },
   { k: 'putCallRatio', l: 'P/C Vol', align: 'right', t: 'Put / call volume, nearest expirations', w: 'min-w-[70px]' },
-  { k: 'putCallOI', l: 'P/C OI', align: 'right', t: 'Put / call open interest, all listed expirations (OCC)', w: 'min-w-[70px]' },
+  { k: 'putCallOI', l: 'P/C OI', align: 'right', t: 'Put / call open interest, all listed expirations', w: 'min-w-[70px]' },
   { k: 'gammaRisk', l: 'GEX', align: 'right', t: 'Net dealer gamma, USD per 1% move', w: 'min-w-[72px]' },
   { k: 'otmSkew', l: 'Skew', align: 'right', t: `25-delta put IV minus call IV, vol points (~30-day expiry)`, w: 'min-w-[50px]' },
   { k: 'unusualAtm', l: 'Unus. ATM', align: 'right', t: 'At-the-money volume ÷ open interest', w: 'min-w-[72px]' },
@@ -119,12 +119,14 @@ export function Sparkline({ closes }: { closes?: number[] }) {
   );
 }
 
-function TrendCell({ trend }: { trend: string }) {
+function TrendCell({ row }: { row: Row }) {
+  const { trend } = row;
   const rank = trendRank(trend);
   if (!rank) return <Blank />;
   const up = rank > 0, strong = Math.abs(rank) === 2;
+  const against = (avg?: number) => (avg && row.priceNum != null ? `${fmtPrice(avg, priceDigits(row))} · last ${fmtPct((row.priceNum / avg - 1) * 100, 1)}` : 'n/a');
   return (
-    <span className={`inline-flex items-center gap-1.5 whitespace-nowrap ${up ? UP : DOWN}`}>
+    <span data-tip={`50-day average ${against(row.ma50)}\n200-day average ${against(row.ma200)}`} className={`inline-flex items-center gap-1.5 whitespace-nowrap ${up ? UP : DOWN}`}>
       <svg width="9" height="10" viewBox="0 0 9 10" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true" className={up ? '' : 'rotate-180'}>
         {strong ? <path d="M1 5 4.5 1.5 8 5M1 9 4.5 5.5 8 9" /> : <path d="M1 7 4.5 3.5 8 7" />}
       </svg>
@@ -133,12 +135,16 @@ function TrendCell({ trend }: { trend: string }) {
   );
 }
 
-function DemandSupplyCell({ value }: { value: string }) {
+function DemandSupplyCell({ row }: { row: Row }) {
+  const value = row.demandSupply;
+  if (!value) return <Blank />;
   const r = dsRank(value);
-  if (!r) return <Blank />;
   const pip = (on: boolean, color: string) => <span className={`h-2.5 w-[5px] rounded-[1px] ${on ? color : 'bg-slate-700/60'}`} />;
+  const where = row.rangePosition != null && row.dayLow != null && row.dayHigh != null
+    ? `\nLast is ${Math.round(row.rangePosition * 100)}% of the way from today’s low ${fmtPrice(row.dayLow, priceDigits(row))} to the high ${fmtPrice(row.dayHigh, priceDigits(row))}`
+    : '';
   return (
-    <span data-tip={value} role="img" aria-label={value} className="inline-flex items-center gap-[2px] align-middle">
+    <span data-tip={`${value}${where}`} role="img" aria-label={value} className="inline-flex items-center gap-[2px] align-middle">
       {pip(r <= -2, 'bg-red-400')}
       {pip(r <= -1, 'bg-red-400')}
       <span className="mx-[1px] h-3.5 w-px bg-slate-600" />
@@ -270,9 +276,9 @@ function ScreenerRowBase({ row, opt, spark, pending, selected, onToggle, onOpen 
       <td className={`${TD} text-right`}>
         {row.priceNum != null ? (
           <div className="leading-tight">
-            <div className="font-medium text-slate-100">{fmtPrice(row.priceNum)}</div>
+            <div className="font-medium text-slate-100">{fmtPrice(row.priceNum, priceDigits(row))}</div>
             <div className={`text-[10px] ${toneOf(row.perf)}`}>
-              {row.changeNum != null && <span className="opacity-80">{signed(row.changeNum)}</span>}
+              {row.changeNum != null && <span className="opacity-80">{signed(row.changeNum, priceDigits(row))}</span>}
               {row.perf != null && <span className="ml-1.5 font-medium">{fmtPct(row.perf)}</span>}
             </div>
           </div>
@@ -281,10 +287,23 @@ function ScreenerRowBase({ row, opt, spark, pending, selected, onToggle, onOpen 
         )}
       </td>
       <td className={TD}><Sparkline closes={spark} /></td>
-      <td className={`${TD} text-right text-slate-300`}>{row.vol != null && row.vol > 0 ? fmtVolume(row.vol) : <Blank />}</td>
+      <td className={`${TD} text-right`}>
+        {row.vol != null && row.vol > 0 ? (
+          <div
+            className="leading-tight"
+            data-tip={[
+              row.category === 'Crypto' ? '24-hour volume in US dollars' : null,
+              row.relVolume != null && row.avgVolume != null ? `${row.relVolume.toFixed(2)}× the 3-month daily average of ${fmtVolume(row.avgVolume)}` : null,
+            ].filter(Boolean).join('\n') || undefined}
+          >
+            <div className="text-slate-300">{row.category === 'Crypto' ? '$' : ''}{fmtVolume(row.vol)}</div>
+            {row.relVolume != null && <div className={`text-[10px] ${row.relVolume >= 1.5 ? 'text-amber-300' : 'text-slate-500'}`}>{row.relVolume.toFixed(2)}×</div>}
+          </div>
+        ) : <Blank />}
+      </td>
 
-      <td className={`${TD} ${RULE}`}>{row.quoted ? <TrendCell trend={row.trend} /> : <Blank />}</td>
-      <td className={TD}>{row.quoted ? <DemandSupplyCell value={row.demandSupply} /> : <Blank />}</td>
+      <td className={`${TD} ${RULE}`}>{row.quoted ? <TrendCell row={row} /> : <Blank />}</td>
+      <td className={TD}>{row.quoted ? <DemandSupplyCell row={row} /> : <Blank />}</td>
       <td className={`${TD} text-right`}>{row.dex != null ? <DexCell dex={row.dex} /> : <Blank />}</td>
 
       <td className={`${TD} ${RULE} whitespace-nowrap`}>
@@ -308,7 +327,7 @@ function ScreenerRowBase({ row, opt, spark, pending, selected, onToggle, onOpen 
             ratio={live.putCallRatioOI}
             puts={live.putOI}
             calls={live.callOI}
-            tip={`Put OI ${fmtInt(live.putOI)} · Call OI ${fmtInt(live.callOI)}\n${live.oiSource === 'occ' ? 'All listed expirations · source OCC' : 'Nearest expirations'}`}
+            tip={`Put OI ${fmtInt(live.putOI)} · Call OI ${fmtInt(live.callOI)}\n${live.oiSource === 'occ' ? 'All listed expirations' : 'Nearest expirations'}`}
           />
         ) : blank}
       </td>

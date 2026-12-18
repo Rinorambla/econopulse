@@ -23,10 +23,20 @@ export interface MarketData {
   rawVolume?: number;
   trend: string;
   demandSupply: string;
-  intradayFlow?: string;
   sector?: string;
   category?: string;
   aiSignal?: AiSignal;
+  previousClose?: number;
+  dayHigh?: number;
+  dayLow?: number;
+  /** 0 = at the session low, 1 = at the session high. */
+  rangePosition?: number;
+  /** Average daily volume over three months. */
+  avgVolume?: number;
+  /** Session volume ÷ average daily volume. */
+  relVolume?: number;
+  ma50?: number;
+  ma200?: number;
 }
 
 export interface Row extends MarketData {
@@ -94,13 +104,14 @@ export const trendRank = (t: string) => ({ 'Strong Up': 2, Up: 1, Down: -1, 'Str
 export const dsRank = (d: string) => ({ 'High Demand': 2, 'Moderate Demand': 1, 'Moderate Supply': -1, 'High Supply': -2 }[d] ?? 0);
 
 /** The four inputs of the directional score, each already weighted. */
-export function dexParts(perf: number, trend: string, demandSupply: string, vol: number) {
-  const volW = vol > 50e6 ? 8 : vol > 10e6 ? 5 : vol > 1e6 ? 2 : 0;
+export function dexParts(perf: number, trend: string, demandSupply: string, relVolume: number | null) {
+  // Volume counts in the direction of the move, by how it compares with an average day.
+  const volW = relVolume == null ? 0 : relVolume >= 2 ? 8 : relVolume >= 1.25 ? 5 : relVolume >= 0.75 ? 2 : 0;
   return {
     performance: perf * 8,
     trend: (TREND_W[trend] ?? 0) * 18,
     demandSupply: (DS_W[demandSupply] ?? 0) * 14,
-    volume: perf > 0 ? volW : -volW,
+    volume: perf > 0 ? volW : perf < 0 ? -volW : 0,
   };
 }
 
@@ -112,7 +123,7 @@ export function toRows(data: MarketData[]): Row[] {
     const vol = quoted ? (typeof d.rawVolume === 'number' ? d.rawVolume : parseVolume(d.volume)) : null;
     let dex: number | null = null;
     if (perf != null) {
-      const p = dexParts(perf, d.trend, d.demandSupply, vol ?? 0);
+      const p = dexParts(perf, d.trend, d.demandSupply, d.relVolume ?? null);
       dex = Math.max(-100, Math.min(100, Math.round(p.performance + p.trend + p.demandSupply + p.volume)));
     }
     return { ...d, quoted, priceNum: quoted ? priceNum : null, changeNum: quoted ? toNum(d.change) : null, perf, vol, dex, rs: 50 };
@@ -133,10 +144,14 @@ export function toRows(data: MarketData[]): Row[] {
 export const MINUS = '−';
 export const signed = (n: number, digits = 2) => `${n > 0 ? '+' : n < 0 ? MINUS : ''}${Math.abs(n).toFixed(digits)}`;
 export const fmtPct = (n: number, digits = 2) => `${signed(n, digits)}%`;
-export function fmtPrice(n: number): string {
-  const d = n < 1 ? 4 : 2;
-  return n.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+export function fmtPrice(n: number, digits = n < 1 ? 4 : 2): string {
+  return n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
+/** Decimals a price needs to show a day's move: pips for FX pairs, four places under a dollar. */
+export const priceDigits = (r: Row) => {
+  const p = r.priceNum ?? 0;
+  return r.category === 'Forex' ? (p >= 20 ? 3 : 5) : p > 0 && p < 1 ? 4 : 2;
+};
 export function fmtVolume(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
@@ -173,9 +188,13 @@ export const ROW_SORT: Record<string, (r: Row) => number | string | null> = {
   price: (r) => r.priceNum,
   performance: (r) => r.perf,
   volume: (r) => r.vol,
-  // Ties inside a trend or demand bucket are broken by the size of the move.
-  trend: (r) => (r.perf == null ? null : trendRank(r.trend) * 1000 + r.perf),
-  demandSupply: (r) => (r.perf == null ? null : dsRank(r.demandSupply) * 1000 + r.perf),
+  // Within a trend bucket, by the distance of the price from its 50-day average.
+  trend: (r) => {
+    const rank = trendRank(r.trend);
+    if (!rank || r.priceNum == null) return null;
+    return rank * 1000 + (r.ma50 ? (r.priceNum / r.ma50 - 1) * 100 : 0);
+  },
+  demandSupply: (r) => (r.quoted && r.demandSupply ? r.rangePosition ?? null : null),
   dex: (r) => r.dex,
   aiScore: (r) => (r.quoted ? r.aiSignal?.compositeScore ?? null : null),
 };

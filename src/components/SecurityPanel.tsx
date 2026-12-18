@@ -180,7 +180,7 @@ export default function SecurityPanel({ symbol, chartHeight = 520, stacked = fal
                 <div className="min-w-0">
                   <div className="text-[12px] text-slate-200 leading-snug line-clamp-2">{n.title}</div>
                   <div className="text-[10px] text-slate-500 mt-0.5">
-                    {n.publisher}{n.publishedAt ? ` · ${new Date(n.publishedAt).toLocaleString()}` : ''}
+                    {[n.publisher && !/yahoo/i.test(n.publisher) ? n.publisher : null, n.publishedAt ? new Date(n.publishedAt).toLocaleString() : null].filter(Boolean).join(' · ')}
                   </div>
                 </div>
               </a>

@@ -29,6 +29,10 @@ export const metadata: Metadata = {
   formatDetection: {
     telephone: false,
   },
+  // Google Search Console ownership proof: removing it un-verifies the property.
+  verification: {
+    google: 'YLuUUVj4uS5a0pmEi5Bm0TVe8DmssMh_65EIeFyMANg',
+  },
   openGraph: {
     type: 'website',
     siteName: 'EconoPulse',
